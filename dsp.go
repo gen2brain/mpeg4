@@ -5,6 +5,7 @@ var (
 	xvidKernel    = xvidGo
 	putHalfKernel = putHalfGo
 	averageKernel = averageGo
+	qpelKernel    = qpelFilterGo
 )
 
 type dspSet struct {
@@ -26,4 +27,5 @@ func dspGo() {
 	xvidKernel = xvidGo
 	putHalfKernel = putHalfGo
 	averageKernel = averageGo
+	qpelKernel = qpelFilterGo
 }

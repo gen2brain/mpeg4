@@ -142,7 +142,10 @@ func makeRmax(codes []tcoefCode) (t [2][64]int8) {
 }
 
 func readTcoef(br *bitReader, table int) (last bool, run, level int, ok bool) {
-	w := br.peek(tcoefLUTBits + 1)
+	return decodeTcoef(br, table, br.peek(tcoefLUTBits+1))
+}
+
+func decodeTcoef(br *bitReader, table int, w uint32) (last bool, run, level int, ok bool) {
 	e := lutTcoef[table][w>>1]
 	if e == 0 {
 		return false, 0, 0, false
@@ -158,8 +161,8 @@ func readTcoef(br *bitReader, table int) (last bool, run, level int, ok bool) {
 }
 
 func readACEvent(br *bitReader, table int) (last bool, run, level int, err error) {
-	if br.peek(7) != 0b0000011 {
-		last, run, level, ok := readTcoef(br, table)
+	if w := br.peek(tcoefLUTBits + 1); w>>(tcoefLUTBits-6) != 0b0000011 {
+		last, run, level, ok := decodeTcoef(br, table, w)
 		if !ok {
 			return false, 0, 0, ErrInvalid
 		}

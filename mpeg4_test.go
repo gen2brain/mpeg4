@@ -1274,6 +1274,62 @@ func TestMCKernels(t *testing.T) {
 	})
 }
 
+func TestQpelKernels(t *testing.T) {
+	eachDSP(t, func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(9, 10))
+		src := make([]uint8, 48*48)
+		for range 4000 {
+			for i := range src {
+				src[i] = uint8(rng.IntN(256))
+				if rng.IntN(3) == 0 {
+					src[i] = uint8(255 * rng.IntN(2))
+				}
+			}
+			w, h := []int{8, 16}[rng.IntN(2)], []int{4, 8, 9, 16, 17}[rng.IntN(5)]
+			stride := w + 7 + rng.IntN(16)
+			step := 1
+			if rng.IntN(2) == 0 {
+				step = stride
+			}
+			dstride, frac, rnd := w+rng.IntN(16), 1+rng.IntN(3), rng.IntN(2)
+			if (h-1)*stride+w+7*step > len(src) {
+				continue
+			}
+			got, want := make([]uint8, h*dstride), make([]uint8, h*dstride)
+			for i := range got {
+				got[i] = uint8(rng.IntN(256))
+			}
+			copy(want, got)
+			qpelKernel(got, dstride, src, stride, step, w, h, frac, rnd)
+			qpelRef(want, dstride, src, stride, step, w, h, frac, rnd)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("qpel w %d h %d step %d frac %d rnd %d differs", w, h, step, frac, rnd)
+			}
+			qpelFilterGo(got, dstride, src, stride, step, w, h, frac, rnd)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("qpelFilterGo w %d h %d step %d frac %d rnd %d differs", w, h, step, frac, rnd)
+			}
+		}
+	})
+}
+
+func qpelRef(dst []uint8, dstride int, src []uint8, stride, step, w, h, frac, rnd int) {
+	for j := range h {
+		for i := range w {
+			at := func(k int) int32 { return int32(src[j*stride+i+k*step]) }
+			acc := 160*(at(3)+at(4)) - 48*(at(2)+at(5)) + 24*(at(1)+at(6)) - 8*(at(0)+at(7))
+			v := max(0, min(255, (acc+128-int32(rnd))>>8))
+			switch frac {
+			case 1:
+				v = (at(3) + v + 1 - int32(rnd)) >> 1
+			case 3:
+				v = (v + at(4) + 1 - int32(rnd)) >> 1
+			}
+			dst[j*dstride+i] = uint8(v)
+		}
+	}
+}
+
 func putHalfRef(dst []uint8, dstride int, src []uint8, stride, w, h, mode, rnd int) {
 	for j := range h {
 		for i := range w {

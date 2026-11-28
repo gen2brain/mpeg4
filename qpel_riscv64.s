@@ -1,0 +1,73 @@
+//go:build riscv64 && riscv64.rva23u64 && go1.26 && !noasm
+
+#include "textflag.h"
+
+// func qpelFilterRVV(dst *uint8, dstride int, src *uint8, stride, step, w, h, frac, rnd int)
+TEXT ·qpelFilterRVV(SB), NOSPLIT, $0-72
+	MOV dst+0(FP), X10
+	MOV dstride+8(FP), X11
+	MOV src+16(FP), X12
+	MOV stride+24(FP), X13
+	MOV step+32(FP), X14
+	MOV w+40(FP), X15
+	MOV h+48(FP), X16
+	MOV frac+56(FP), X17
+	MOV rnd+64(FP), X18
+	SLLI $1, X18, X5
+	WORD $0x00a29073
+	MOV $16, X19
+	SUB X18, X19
+	MOV $20, X20
+	MOV $6, X21
+	MOV $3, X22
+	SLLI $1, X14, X23
+	ADD X14, X23
+	MOV $3, X5
+	BNE X5, X17, rows
+	ADD X14, X23
+
+rows:
+	VSETVLI X15, E8, M1, TA, MA, X0
+	MOV X12, X6
+	VLE8V (X6), V1
+	ADD X14, X6
+	VLE8V (X6), V2
+	ADD X14, X6
+	VLE8V (X6), V3
+	ADD X14, X6
+	VLE8V (X6), V4
+	ADD X14, X6
+	VLE8V (X6), V5
+	ADD X14, X6
+	VLE8V (X6), V6
+	ADD X14, X6
+	VLE8V (X6), V7
+	ADD X14, X6
+	VLE8V (X6), V8
+	VWADDUVV V5, V4, V10
+	VWADDUVV V6, V3, V12
+	VWADDUVV V7, V2, V14
+	VWADDUVV V8, V1, V16
+	VSETVLI X15, E16, M2, TA, MA, X0
+	VMULVX X20, V10, V18
+	VNMSACVX V12, X21, V18
+	VMACCVX V14, X22, V18
+	VSUBVV V16, V18, V18
+	VADDVX X19, V18, V18
+	VSRAVI $5, V18, V18
+	VMAXVX X0, V18, V18
+	VSETVLI X15, E8, M1, TA, MA, X0
+	VNCLIPUWI $0, V18, V20
+	MOV $2, X5
+	BEQ X5, X17, store
+	ADD X12, X23, X6
+	VLE8V (X6), V21
+	VAADDUVV V21, V20, V20
+
+store:
+	VSE8V V20, (X10)
+	ADD X13, X12
+	ADD X11, X10
+	ADDI $-1, X16
+	BNEZ X16, rows
+	RET

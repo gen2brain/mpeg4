@@ -174,8 +174,8 @@ func (p *plane) fetch(x, y int) int32 {
 
 type mcScratch struct {
 	edge  [17 * 17]uint8
-	src   [17 * 17]int32
-	stage [17 * 16]int32
+	ext   [17 * 24]uint8
+	stage [23 * 16]uint8
 }
 
 func mcHalf(sc *mcScratch, dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int, clip bool) {
@@ -397,21 +397,23 @@ func decodeShortIntraBlock(br *bitReader, coded bool, qp int32, out *[64]int32) 
 	return nil
 }
 
-func qpelTap(s []int32, rc int32) int32 {
-	acc := 160*(s[3]+s[4]) - 48*(s[2]+s[5]) + 24*(s[1]+s[6]) - 8*(s[0]+s[7])
-
-	return max(0, min(255, (acc+128-rc)>>8))
-}
-
-func mirror(t, size int) int {
-	switch {
-	case t < 0:
-		return -t - 1
-	case t >= size:
-		return 2*size - 1 - t
+func qpelFilterGo(dst []uint8, dstride int, src []uint8, stride, step, w, h, frac, rnd int) {
+	_, _ = dst[(h-1)*dstride+w-1], src[(h-1)*stride+w-1+7*step]
+	for j := range h {
+		d, s := dst[j*dstride:j*dstride+w], src[j*stride:]
+		for i := range d {
+			t := func(k int) int { return int(s[i+k*step]) }
+			acc := 20*(t(3)+t(4)) - 6*(t(2)+t(5)) + 3*(t(1)+t(6)) - (t(0) + t(7))
+			v := max(0, min(255, (acc+16-rnd)>>5))
+			switch frac {
+			case 1:
+				v = (v + t(3) + 1 - rnd) >> 1
+			case 3:
+				v = (v + t(4) + 1 - rnd) >> 1
+			}
+			d[i] = uint8(v)
+		}
 	}
-
-	return t
 }
 
 func mcQpel(sc *mcScratch, dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int, clip bool) {
@@ -438,75 +440,37 @@ func mcQpel(sc *mcScratch, dst []uint8, dstride int, ref *plane, x0, y0 int, m m
 		}
 		return
 	}
-	src := &sc.src
+	const es = 24
+	ext := sc.ext[:]
 	if ix >= 0 && iy >= 0 && ix+w1 <= ref.width && iy+h1 <= ref.height {
 		for j := range h1 {
-			row := ref.pix[(iy+j)*ref.stride+ix:][:w1]
-			for i, v := range row {
-				src[j*17+i] = int32(v)
-			}
+			copy(ext[j*es+3:j*es+3+w1], ref.pix[(iy+j)*ref.stride+ix:])
 		}
 	} else {
-		for j := range h1 {
-			for i := range w1 {
-				src[j*17+i] = ref.fetch(ix+i, iy+j)
-			}
-		}
+		ref.block(ext[3:], es, ix, iy, w1, h1)
 	}
-	rc := int32(rnd)
-	stage := &sc.stage
-	var ext [23]int32
-	for r := range h1 {
-		copy(ext[3:3+w1], src[r*17:r*17+w1])
+	for j := range h1 {
+		row := ext[j*es : j*es+w1+6]
 		for k := range 3 {
-			ext[2-k] = ext[3+k]
-			ext[3+w1+k] = ext[3+w1-1-k]
-		}
-		st := stage[r*16 : r*16+w]
-		switch fx {
-		case 0:
-			copy(st, ext[3:3+w])
-		case 1:
-			for i := range st {
-				st[i] = (ext[i+3] + qpelTap(ext[i:i+8], rc) + 1 - rc) >> 1
-			}
-		case 2:
-			for i := range st {
-				st[i] = qpelTap(ext[i:i+8], rc)
-			}
-		default:
-			for i := range st {
-				st[i] = (qpelTap(ext[i:i+8], rc) + ext[i+4] + 1 - rc) >> 1
-			}
+			row[2-k] = row[3+k]
+			row[3+w1+k] = row[3+w1-1-k]
 		}
 	}
 	if fy == 0 {
-		for j := range h {
-			row := dst[j*dstride : j*dstride+w]
-			for i := range row {
-				row[i] = uint8(stage[j*16+i])
-			}
-		}
+		qpelKernel(dst, dstride, ext, es, 1, w, h, fx, rnd)
 		return
 	}
-	var r [8][]int32
-	for j := range h {
-		for k := range 8 {
-			o := mirror(j+k-3, h1) * 16
-			r[k] = stage[o : o+w]
+	stage := sc.stage[:]
+	if fx == 0 {
+		for j := range h1 {
+			copy(stage[(j+3)*16:(j+3)*16+w], ext[j*es+3:])
 		}
-		row := dst[j*dstride : j*dstride+w]
-		cur, next := stage[j*16:j*16+w], stage[(j+1)*16:(j+1)*16+w]
-		for i := range row {
-			acc := 160*(r[3][i]+r[4][i]) - 48*(r[2][i]+r[5][i]) + 24*(r[1][i]+r[6][i]) - 8*(r[0][i]+r[7][i])
-			l := max(0, min(255, (acc+128-rc)>>8))
-			switch fy {
-			case 1:
-				l = (cur[i] + l + 1 - rc) >> 1
-			case 3:
-				l = (l + next[i] + 1 - rc) >> 1
-			}
-			row[i] = uint8(l)
-		}
+	} else {
+		qpelKernel(stage[3*16:], 16, ext, es, 1, w, h1, fx, rnd)
 	}
+	for k := range 3 {
+		copy(stage[(2-k)*16:(2-k)*16+w], stage[(3+k)*16:])
+		copy(stage[(3+h1+k)*16:(3+h1+k)*16+w], stage[(3+h1-1-k)*16:])
+	}
+	qpelKernel(dst, dstride, stage, 16, 16, w, h, fy, rnd)
 }

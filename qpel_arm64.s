@@ -1,0 +1,80 @@
+//go:build !noasm
+
+#include "textflag.h"
+
+// func qpelFilterNEON(dst *uint8, dstride int, src *uint8, stride, step, w, h, frac, rnd int)
+TEXT ·qpelFilterNEON(SB), NOSPLIT, $0-72
+	MOVD dst+0(FP), R0
+	MOVD dstride+8(FP), R1
+	MOVD src+16(FP), R2
+	MOVD stride+24(FP), R3
+	MOVD step+32(FP), R4
+	MOVD w+40(FP), R5
+	MOVD h+48(FP), R6
+	MOVD frac+56(FP), R7
+	MOVD rnd+64(FP), R8
+	MOVD $20, R9
+	VMOV R9, V15.H[0]
+	MOVD $6, R9
+	VMOV R9, V15.H[1]
+	MOVD $3, R9
+	VMOV R9, V15.H[2]
+	MOVD $16, R9
+	SUB R8, R9, R9
+	VDUP R9, V14.H8
+	VDUP R8, V13.B8
+	LSL $1, R4, R14
+	ADD R4, R14, R14
+	CMP $3, R7
+	BNE tap
+	ADD R4, R14, R14
+tap:
+rows:
+	MOVD ZR, R10
+cols:
+	ADD R2, R10, R11
+	MOVD R11, R12
+	FMOVD (R12), F0
+	ADD R4, R12, R12
+	FMOVD (R12), F1
+	ADD R4, R12, R12
+	FMOVD (R12), F2
+	ADD R4, R12, R12
+	FMOVD (R12), F3
+	ADD R4, R12, R12
+	FMOVD (R12), F4
+	ADD R4, R12, R12
+	FMOVD (R12), F5
+	ADD R4, R12, R12
+	FMOVD (R12), F6
+	ADD R4, R12, R12
+	FMOVD (R12), F7
+	WORD $0x2e240070
+	WORD $0x2e250051
+	WORD $0x2e260032
+	WORD $0x2e270013
+	WORD $0x4f4f8214
+	WORD $0x6f5f4234
+	WORD $0x6f6f0254
+	VSUB V19.H8, V20.H8, V20.H8
+	VADD V14.H8, V20.H8, V20.H8
+	WORD $0x2f0b8695
+	CMP $2, R7
+	BEQ store
+	ADD R11, R14, R15
+	FMOVD (R15), F22
+	WORD $0x2e3616b7
+	VEOR V22.B8, V21.B8, V21.B8
+	VAND V13.B8, V21.B8, V21.B8
+	WORD $0x2e3586f5
+store:
+	ADD R0, R10, R15
+	FMOVD F21, (R15)
+	ADD $8, R10, R10
+	CMP R5, R10
+	BLT cols
+	ADD R3, R2, R2
+	ADD R1, R0, R0
+	SUBS $1, R6, R6
+	BNE rows
+	RET
