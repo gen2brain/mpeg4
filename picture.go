@@ -7,6 +7,9 @@ type Picture struct {
 
 	Y, Cb, Cr        []uint8
 	StrideY, StrideC int
+
+	// SARWidth and SARHeight are the pixel aspect ratio, 0 when unknown.
+	SARWidth, SARHeight int
 }
 
 type mbInfo struct {
@@ -21,6 +24,7 @@ type mbInfo struct {
 type frame struct {
 	mbw, mbh         int
 	width, height    int
+	parW, parH       int
 	time             int64
 	y, cb, cr        []uint8
 	strideY, strideC int
@@ -38,7 +42,7 @@ func newFrame(mbw, mbh int) *frame {
 }
 
 func (f *frame) picture() *Picture {
-	return &Picture{Width: f.width, Height: f.height, Y: f.y, Cb: f.cb, Cr: f.cr, StrideY: f.strideY, StrideC: f.strideC}
+	return &Picture{Width: f.width, Height: f.height, Y: f.y, Cb: f.cb, Cr: f.cr, StrideY: f.strideY, StrideC: f.strideC, SARWidth: f.parW, SARHeight: f.parH}
 }
 
 func clampPixel(v int32) uint8 {

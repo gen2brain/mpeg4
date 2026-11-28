@@ -221,7 +221,8 @@ func le32(b []byte) uint32 { return binary.LittleEndian.Uint32(b) }
 
 func le64(b []byte) uint64 { return binary.LittleEndian.Uint64(b) }
 
-func parseBitmapInfo(b []byte) (*BitmapInfo, error) {
+// ParseBitmapInfo parses a BITMAPINFOHEADER, such as a Matroska VfW codec private.
+func ParseBitmapInfo(b []byte) (*BitmapInfo, error) {
 	if len(b) < 40 {
 		return nil, ErrInvalid
 	}
@@ -238,7 +239,8 @@ func parseBitmapInfo(b []byte) (*BitmapInfo, error) {
 	return bi, nil
 }
 
-func parseWaveFormat(b []byte) (*WaveFormat, error) {
+// ParseWaveFormat parses a WAVEFORMATEX, such as a Matroska ACM codec private.
+func ParseWaveFormat(b []byte) (*WaveFormat, error) {
 	if len(b) < 14 {
 		return nil, ErrInvalid
 	}

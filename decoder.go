@@ -11,6 +11,9 @@ type Decoder struct {
 	spare    *frame
 	dp       []dpMB
 	pending  bool
+	coded    int
+	notCoded int
+	dropped  int
 	timeBase int64
 	lastBase int64
 	idct     func(*[64]int32)
@@ -37,8 +40,10 @@ func (d *Decoder) Decode(data []byte) ([]*Picture, error) {
 		}
 		t := d.vopTime(p)
 		if !p.coded {
+			d.notCoded++
 			continue
 		}
+		d.coded++
 		if pics, err = d.decodeVOP(p, br, t, pics); err != nil {
 			return pics, err
 		}
@@ -57,6 +62,10 @@ func (d *Decoder) Flush() []*Picture {
 	return []*Picture{d.future.picture()}
 }
 
+func (d *Decoder) reset() {
+	d.past, d.future, d.pending = nil, nil, false
+}
+
 func (d *Decoder) decodeShort(data []byte) ([]*Picture, error) {
 	var pics []*Picture
 	for _, b := range splitPictures(data) {
@@ -67,6 +76,7 @@ func (d *Decoder) decodeShort(data []byte) ([]*Picture, error) {
 			return pics, err
 		}
 		d.hs.vol = shortVOL(format)
+		d.coded++
 		if pics, err = d.decodeVOP(p, &br, d.vopTime(p), pics); err != nil {
 			return pics, err
 		}
@@ -109,6 +119,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 	}
 	if p.codingType == vopB {
 		if d.past == nil {
+			d.dropped++
 			return pics, nil
 		}
 		if d.bframe == nil {
@@ -116,6 +127,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 		}
 		cur := d.bframe
 		cur.width, cur.height, cur.time = v.width, v.height, t
+		cur.parW, cur.parH = v.parW, v.parH
 		if err := d.decodeBVOP(p, br, cur, d.past, d.future); err != nil {
 			return pics, err
 		}
@@ -127,6 +139,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 	}
 	cur := d.spare
 	cur.width, cur.height, cur.time = v.width, v.height, t
+	cur.parW, cur.parH = v.parW, v.parH
 	var err error
 	switch {
 	case v.partitioned && (p.codingType == vopI || d.future != nil && (p.codingType == vopP || p.codingType == vopS && v.sprite == spriteGMC)):

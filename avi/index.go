@@ -152,9 +152,9 @@ func (f *File) parseStrl(b []byte) error {
 			var err error
 			switch s.Type {
 			case "vids":
-				s.Video, err = parseBitmapInfo(d)
+				s.Video, err = ParseBitmapInfo(d)
 			case "auds":
-				s.Audio, err = parseWaveFormat(d)
+				s.Audio, err = ParseWaveFormat(d)
 			}
 			if err != nil {
 				return err

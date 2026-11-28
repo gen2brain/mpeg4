@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gen2brain/mpeg4/avi"
 )
@@ -713,6 +715,92 @@ func TestAVIFrames(t *testing.T) {
 		if err != nil || match != len(refs[f]) || len(got) != len(refs[f]) {
 			t.Errorf("%s: %d/%d frames bit-exact, %d decoded, %v", f, match, len(refs[f]), len(got), err)
 		}
+	}
+}
+
+func TestVideo(t *testing.T) {
+	cases := []struct {
+		path  string
+		slots []int
+	}{
+		{"avi/testdata/b_pcm.avi", nil},
+		{"avi/testdata/mp3.avi", []int{0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}},
+	}
+	if dir := os.Getenv("CONFORMANCE_DIR"); dir != "" {
+		cases = append(cases, struct {
+			path  string
+			slots []int
+		}{filepath.Join(dir, "fate", "packed_bframes.avi"), nil})
+	}
+	for _, c := range cases {
+		want, err := decodeAVIMD5(t, c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(c.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := avi.Open(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := f.Video()
+		v, err := NewVideo(s, s.Video.Compression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.Decoder.idct = idctXvid
+		var times []time.Duration
+		for k := 0; ; k++ {
+			p, at, err := v.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("%s: picture %d: %v", c.path, k, err)
+			}
+			if k >= len(want) || pictureMD5(p) != want[k] {
+				t.Fatalf("%s: picture %d differs from the decoder's", c.path, k)
+			}
+			times = append(times, at)
+		}
+		if len(times) != len(want) {
+			t.Fatalf("%s: %d pictures, want %d", c.path, len(times), len(want))
+		}
+		for k, at := range times {
+			slot := k
+			if c.slots != nil {
+				slot = c.slots[k]
+			}
+			if at != s.Time(int64(s.Start)+int64(slot)) {
+				t.Errorf("%s: picture %d at %v, want slot %d", c.path, k, at, slot)
+			}
+		}
+		key := -1
+		for i := s.Len() - 1; i > 0 && key < 0; i-- {
+			if _, k := s.SampleTime(i); k {
+				key = i
+			}
+		}
+		if key < 0 {
+			continue
+		}
+		at, _ := s.SampleTime(key)
+		if err := v.Seek(at); err != nil {
+			t.Fatal(err)
+		}
+		p, got, err := v.Next()
+		if err != nil || got < at {
+			t.Fatalf("%s: after seek to %v: %v at %v", c.path, at, err, got)
+		}
+		if idx := slices.Index(times, got); idx < 0 || pictureMD5(p) != want[idx] {
+			t.Errorf("%s: picture at %v after seek to %v differs", c.path, got, at)
+		}
+		t.Logf("%s: %d pictures, seek to %v shows %v", c.path, len(times), at, got)
+	}
+	if _, err := NewVideo(nil, "div3"); err != ErrUnsupported {
+		t.Errorf("DIV3: %v", err)
 	}
 }
 
