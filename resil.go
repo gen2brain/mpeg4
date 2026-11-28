@@ -302,10 +302,11 @@ func (d *Decoder) decodePartitioned(p *vop, br *bitReader, f, ref *frame) error 
 					if k >= 4 {
 						g = &d.grids[k-3]
 					}
-					if err := decodeIntraBlock(br, g, x, y, k < 4, mb.cbp>>(5-k)&1 != 0, &c, &mb.dc[k], &blk); err != nil {
+					dc, err := decodeIntraBlock(br, g, x, y, k < 4, mb.cbp>>(5-k)&1 != 0, &c, &mb.dc[k], &blk)
+					if err != nil {
 						return err
 					}
-					idct(&blk)
+					idct(&blk, dc)
 					f.putIntraBlock(k, mbx, mby, false, &blk)
 				}
 				continue
@@ -318,10 +319,11 @@ func (d *Decoder) decodePartitioned(p *vop, br *bitReader, f, ref *frame) error 
 				if mb.cbp>>(5-k)&1 == 0 {
 					continue
 				}
-				if err := decodeInterBlock(br, int32(mb.qp), p.altScan, mode, v.quantType, &interM, &blk); err != nil {
+				dc, err := decodeInterBlock(br, int32(mb.qp), p.altScan, mode, v.quantType, &interM, &blk)
+				if err != nil {
 					return err
 				}
-				idct(&blk)
+				idct(&blk, dc)
 				f.addBlock(k, mbx, mby, false, &blk)
 			}
 		}

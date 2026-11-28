@@ -180,7 +180,7 @@ func readIntraDC(br *bitReader, luma bool) (int32, error) {
 	return v, nil
 }
 
-func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c *intraCtx, given *int32, out *[64]int32) error {
+func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c *intraCtx, given *int32, out *[64]int32) (bool, error) {
 	a, b, cc := g.at(x-1, y), g.at(x-1, y-1), g.at(x, y-1)
 	fa, fb, fc := int32(1024), int32(1024), int32(1024)
 	if a != nil {
@@ -212,7 +212,7 @@ func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c 
 		} else {
 			v, err := readIntraDC(br, luma)
 			if err != nil {
-				return err
+				return false, err
 			}
 			qf[0] = v
 		}
@@ -222,10 +222,10 @@ func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c 
 		for {
 			last, run, level, err := readCoefEvent(br, c.mode, 0)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if pos += run; pos >= 64 {
-				return ErrInvalid
+				return false, ErrInvalid
 			}
 			r := inv[pos]
 			qf[r] = max(-2048, min(2047, int32(level)))
@@ -271,6 +271,7 @@ func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c 
 		}
 		if c.mismatch && sum&1 == 0 {
 			out[63] ^= 1
+			set |= 1 << 63
 		}
 	} else {
 		even := 1 - qp&1
@@ -293,7 +294,7 @@ func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c 
 		n.col[k] = qf[8*(1+k)]
 	}
 
-	return nil
+	return set == 1, nil
 }
 
 func abs32(v int32) int32 {

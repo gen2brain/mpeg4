@@ -16,7 +16,7 @@ type Decoder struct {
 	dropped  int
 	timeBase int64
 	lastBase int64
-	idct     func(*[64]int32)
+	idct     func(*[64]int32, bool)
 }
 
 // NewDecoder returns a decoder; fourcc is the container's codec tag, or empty.
@@ -85,7 +85,7 @@ func (d *Decoder) decodeShort(data []byte) ([]*Picture, error) {
 	return pics, nil
 }
 
-func (d *Decoder) selectIDCT() func(*[64]int32) {
+func (d *Decoder) selectIDCT() func(*[64]int32, bool) {
 	if d.idct != nil {
 		return d.idct
 	}
@@ -270,10 +270,11 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 					if i >= 4 {
 						g = &d.grids[i-3]
 					}
-					if err := decodeIntraBlock(br, g, x, y, i < 4, cbp>>(5-i)&1 != 0, &c, nil, &blk); err != nil {
+					dc, err := decodeIntraBlock(br, g, x, y, i < 4, cbp>>(5-i)&1 != 0, &c, nil, &blk)
+					if err != nil {
 						return err
 					}
-					idct(&blk)
+					idct(&blk, dc)
 					f.putIntraBlock(i, mbx, mby, fieldDCT, &blk)
 				}
 				continue
@@ -337,10 +338,11 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 				if cbp>>(5-i)&1 == 0 {
 					continue
 				}
-				if err := decodeInterBlock(br, int32(c.qp), p.altScan, coefMPEG4, v.quantType, &interM, &blk); err != nil {
+				dc, err := decodeInterBlock(br, int32(c.qp), p.altScan, coefMPEG4, v.quantType, &interM, &blk)
+				if err != nil {
 					return err
 				}
-				idct(&blk)
+				idct(&blk, dc)
 				f.addBlock(i, mbx, mby, fieldDCT, &blk)
 			}
 			if br.overrun() {
@@ -405,10 +407,11 @@ func (d *Decoder) decodeIntraVOP(p *vop, br *bitReader, f *frame) error {
 				if i >= 4 {
 					g = &d.grids[i-3]
 				}
-				if err := decodeIntraBlock(br, g, x, y, i < 4, cbp>>(5-i)&1 != 0, &c, nil, &blk); err != nil {
+				dc, err := decodeIntraBlock(br, g, x, y, i < 4, cbp>>(5-i)&1 != 0, &c, nil, &blk)
+				if err != nil {
 					return err
 				}
-				idct(&blk)
+				idct(&blk, dc)
 				f.putIntraBlock(i, mbx, mby, fieldDCT, &blk)
 			}
 			if br.overrun() {
@@ -518,10 +521,11 @@ func (d *Decoder) decodeShortVOP(p *vop, br *bitReader, f, ref *frame) error {
 			if intra {
 				d.mvs.setMB(mbx, mby, mv{})
 				for i := range 6 {
-					if err := decodeShortIntraBlock(br, cbp>>(5-i)&1 != 0, qp, &blk); err != nil {
+					dc, err := decodeShortIntraBlock(br, cbp>>(5-i)&1 != 0, qp, &blk)
+					if err != nil {
 						return err
 					}
-					idct(&blk)
+					idct(&blk, dc)
 					f.putIntraBlock(i, mbx, mby, false, &blk)
 				}
 				if br.overrun() {
@@ -539,10 +543,11 @@ func (d *Decoder) decodeShortVOP(p *vop, br *bitReader, f, ref *frame) error {
 				if cbp>>(5-i)&1 == 0 {
 					continue
 				}
-				if err := decodeInterBlock(br, qp, false, coefShort, false, nil, &blk); err != nil {
+				dc, err := decodeInterBlock(br, qp, false, coefShort, false, nil, &blk)
+				if err != nil {
 					return err
 				}
-				idct(&blk)
+				idct(&blk, dc)
 				f.addBlock(i, mbx, mby, false, &blk)
 			}
 			if br.overrun() {
@@ -708,10 +713,11 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 				if cbp>>(5-i)&1 == 0 {
 					continue
 				}
-				if err := decodeInterBlock(br, int32(qp), p.altScan, coefMPEG4, v.quantType, &interM, &blk); err != nil {
+				dc, err := decodeInterBlock(br, int32(qp), p.altScan, coefMPEG4, v.quantType, &interM, &blk)
+				if err != nil {
 					return err
 				}
-				idct(&blk)
+				idct(&blk, dc)
 				f.addBlock(i, mbx, mby, fieldDCT, &blk)
 			}
 			if br.overrun() {

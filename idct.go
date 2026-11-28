@@ -47,15 +47,6 @@ func islow1D(in [8]int32, shift uint) (out [8]int32) {
 	return out
 }
 
-func acZero(b *[64]int32) bool {
-	var or int32
-	for _, v := range b[1:] {
-		or |= v
-	}
-
-	return or == 0
-}
-
 func fillDC(b *[64]int32) {
 	v := (b[0] + 4) >> 3
 	for i := range b {
@@ -63,8 +54,8 @@ func fillDC(b *[64]int32) {
 	}
 }
 
-func idctIslow(b *[64]int32) {
-	if acZero(b) {
+func idctIslow(b *[64]int32, dcOnly bool) {
+	if dcOnly {
 		fillDC(b)
 		return
 	}
@@ -137,7 +128,7 @@ func makeXvidBasis() (b [4][8][8]int32) {
 
 func scaled(c, v int32) int32 { return c * v >> 16 }
 
-func idctXvid(b *[64]int32) { xvidKernel(b) }
+func idctXvid(b *[64]int32, _ bool) { xvidKernel(b) }
 
 func xvidGo(b *[64]int32) {
 	var g [64]int32

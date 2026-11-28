@@ -332,7 +332,7 @@ func readCoefs(br *bitReader, mode int, pos int, inv *[64]uint8, qf *[64]int32) 
 	}
 }
 
-func decodeInterBlock(br *bitReader, qp int32, altScan bool, mode int, quantMPEG bool, matrix *[64]uint8, out *[64]int32) error {
+func decodeInterBlock(br *bitReader, qp int32, altScan bool, mode int, quantMPEG bool, matrix *[64]uint8, out *[64]int32) (bool, error) {
 	*out = [64]int32{}
 	inv := &inverseScans[scanZZ]
 	if altScan {
@@ -340,13 +340,14 @@ func decodeInterBlock(br *bitReader, qp int32, altScan bool, mode int, quantMPEG
 	}
 	even := 1 - qp&1
 	var sum int32
+	dc := true
 	for pos := 0; ; pos++ {
 		last, run, level, err := readCoefEvent(br, mode, 1)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if pos += run; pos >= 64 {
-			return ErrInvalid
+			return false, ErrInvalid
 		}
 		i := inv[pos]
 		q := max(-2048, min(2047, int32(level)))
@@ -365,6 +366,7 @@ func decodeInterBlock(br *bitReader, qp int32, altScan bool, mode int, quantMPEG
 		}
 		f = max(-2048, min(2047, f))
 		out[i] = f
+		dc = dc && i == 0
 		sum += f
 		if last {
 			break
@@ -372,29 +374,30 @@ func decodeInterBlock(br *bitReader, qp int32, altScan bool, mode int, quantMPEG
 	}
 	if quantMPEG && sum&1 == 0 {
 		out[63] ^= 1
+		dc = false
 	}
 
-	return nil
+	return dc, nil
 }
 
-func decodeShortIntraBlock(br *bitReader, coded bool, qp int32, out *[64]int32) error {
+func decodeShortIntraBlock(br *bitReader, coded bool, qp int32, out *[64]int32) (bool, error) {
 	var qf [64]int32
 	dc := int32(br.read(8))
 	switch dc {
 	case 0, 128:
-		return ErrInvalid
+		return false, ErrInvalid
 	case 255:
 		dc = 128
 	}
 	if coded {
 		if err := readCoefs(br, coefShort, 1, &inverseScans[scanZZ], &qf); err != nil {
-			return err
+			return false, err
 		}
 	}
 	dequantH263(&qf, out, qp, true)
 	out[0] = 8 * dc
 
-	return nil
+	return !coded, nil
 }
 
 func qpelFilterGo(dst []uint8, dstride int, src []uint8, stride, step, w, h, frac, rnd int) {

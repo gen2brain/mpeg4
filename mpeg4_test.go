@@ -367,10 +367,11 @@ func forwardDCT(in *[64]float64) (out [64]float64) {
 }
 
 func TestIslowDC(t *testing.T) {
-	for dc := int32(-2048); dc <= 2047; dc++ {
+	for n := range 2 * 4096 {
+		dc := int32(n/2 - 2048)
 		var got [64]int32
 		got[0] = dc
-		idctIslow(&got)
+		idctIslow(&got, n&1 == 0)
 		row := islow1D([8]int32{dc}, islowConst-islowPass1)
 		if dc == 0 || row == [8]int32{} {
 			row = [8]int32{}
@@ -411,7 +412,7 @@ func TestIDCTAccuracy(t *testing.T) {
 					blk[i] = int32(v)
 				}
 				ref := referenceIDCT(&in)
-				idctIslow(&blk)
+				idctIslow(&blk, false)
 				for i := range ref {
 					want := max(-256, min(255, math.Round(ref[i])))
 					got := max(-256, min(255, float64(blk[i])))
@@ -533,8 +534,12 @@ func FuzzDecode(f *testing.F) {
 }
 
 func decodeAllMD5(t *testing.T, data []byte) (out []string, err error) {
+	return decodeAllMD5With(t, data, idctXvid)
+}
+
+func decodeAllMD5With(t *testing.T, data []byte, idct func(*[64]int32, bool)) (out []string, err error) {
 	d := NewDecoder("")
-	d.idct = idctXvid
+	d.idct = idct
 	if isShortHeader(data) {
 		for _, b := range splitPictures(data) {
 			pics, err := d.Decode(b)
@@ -574,6 +579,32 @@ func decodeAllMD5(t *testing.T, data []byte) (out []string, err error) {
 	}
 
 	return out, nil
+}
+
+func TestDCOnlyHint(t *testing.T) {
+	files, _ := filepath.Glob("testdata/*.m4v")
+	h263, _ := filepath.Glob("testdata/*.h263")
+	claims := 0
+	for _, file := range append(files, h263...) {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decodeAllMD5With(t, data, func(b *[64]int32, dcOnly bool) {
+			if dcOnly {
+				claims++
+				for i, v := range b[1:] {
+					if v != 0 {
+						t.Fatalf("%s: block claimed DC only has coefficient %d = %d", file, i+1, v)
+					}
+				}
+			}
+			idctXvid(b, dcOnly)
+		})
+	}
+	if claims == 0 {
+		t.Fatal("no block was claimed DC only")
+	}
 }
 
 func TestFrames(t *testing.T) {
