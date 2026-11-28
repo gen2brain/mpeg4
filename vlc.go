@@ -160,14 +160,7 @@ func decodeTcoef(br *bitReader, table int, w uint32) (last bool, run, level int,
 	return e>>4&1 != 0, int(e >> 5 & 63), level, true
 }
 
-func readACEvent(br *bitReader, table int) (last bool, run, level int, err error) {
-	if w := br.peek(tcoefLUTBits + 1); w>>(tcoefLUTBits-6) != 0b0000011 {
-		last, run, level, ok := decodeTcoef(br, table, w)
-		if !ok {
-			return false, 0, 0, ErrInvalid
-		}
-		return last, run, level, nil
-	}
+func readACEscape(br *bitReader, table int) (last bool, run, level int, err error) {
 	br.skip(7)
 	switch {
 	case !br.bit():
@@ -256,8 +249,15 @@ func readCoefEvent(br *bitReader, mode, table int) (last bool, run, level int, e
 	case coefRVLC:
 		return readRVLCEvent(br, table)
 	}
+	if w := br.peek(tcoefLUTBits + 1); w>>(tcoefLUTBits-6) != 0b0000011 {
+		last, run, level, ok := decodeTcoef(br, table, w)
+		if !ok {
+			return false, 0, 0, ErrInvalid
+		}
+		return last, run, level, nil
+	}
 
-	return readACEvent(br, table)
+	return readACEscape(br, table)
 }
 
 func readRVLCEvent(br *bitReader, table int) (last bool, run, level int, err error) {
