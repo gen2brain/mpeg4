@@ -74,16 +74,39 @@ func (f *frame) putIntraBlock(i, mbx, mby int, fieldDCT bool, b *[64]int32) {
 	}
 }
 
-func (f *frame) predictMB(refs *[3]plane, mbx, mby int, mvs []mv, rnd int, qpel bool, y *[256]uint8, c *[2][64]uint8) {
+type mbDst struct {
+	y      []uint8
+	ys     int
+	cb, cr []uint8
+	cs     int
+}
+
+func (f *frame) dst(mbx, mby int) mbDst {
+	return mbDst{f.y[mby*16*f.strideY+mbx*16:], f.strideY, f.cb[mby*8*f.strideC+mbx*8:], f.cr[mby*8*f.strideC+mbx*8:], f.strideC}
+}
+
+func tmpDst(y *[256]uint8, c *[2][64]uint8) mbDst { return mbDst{y[:], 16, c[0][:], c[1][:], 8} }
+
+func (d mbDst) average(y *[256]uint8, c *[2][64]uint8) {
+	for r := range 16 {
+		average(d.y[r*d.ys:r*d.ys+16], y[r*16:r*16+16])
+	}
+	for r := range 8 {
+		average(d.cb[r*d.cs:r*d.cs+8], c[0][r*8:r*8+8])
+		average(d.cr[r*d.cs:r*d.cs+8], c[1][r*8:r*8+8])
+	}
+}
+
+func (f *frame) predictMB(refs *[3]plane, mbx, mby int, mvs []mv, rnd int, qpel bool, d mbDst) {
 	mc := mcHalf
 	if qpel {
 		mc = mcQpel
 	}
 	if len(mvs) == 1 {
-		mc(y[:], 16, &refs[0], mbx*16, mby*16, mvs[0], 16, 16, rnd, false)
+		mc(d.y, d.ys, &refs[0], mbx*16, mby*16, mvs[0], 16, 16, rnd, false)
 	} else {
 		for i, m := range mvs {
-			mc(y[(i>>1)*128+(i&1)*8:], 16, &refs[0], mbx*16+(i&1)*8, mby*16+(i>>1)*8, m, 8, 8, rnd, true)
+			mc(d.y[(i>>1)*8*d.ys+(i&1)*8:], d.ys, &refs[0], mbx*16+(i&1)*8, mby*16+(i>>1)*8, m, 8, 8, rnd, true)
 		}
 	}
 	var cm mv
@@ -97,18 +120,8 @@ func (f *frame) predictMB(refs *[3]plane, mbx, mby int, mvs []mv, rnd int, qpel 
 		cm = chromaMV(mvs)
 	}
 	clip := len(mvs) == 4
-	mcHalf(c[0][:], 8, &refs[1], mbx*8, mby*8, cm, 8, 8, rnd, clip)
-	mcHalf(c[1][:], 8, &refs[2], mbx*8, mby*8, cm, 8, 8, rnd, clip)
-}
-
-func (f *frame) putPrediction(mbx, mby int, y *[256]uint8, c *[2][64]uint8) {
-	for r := range 16 {
-		copy(f.y[(mby*16+r)*f.strideY+mbx*16:][:16], y[r*16:r*16+16])
-	}
-	for r := range 8 {
-		copy(f.cb[(mby*8+r)*f.strideC+mbx*8:][:8], c[0][r*8:r*8+8])
-		copy(f.cr[(mby*8+r)*f.strideC+mbx*8:][:8], c[1][r*8:r*8+8])
-	}
+	mcHalf(d.cb, d.cs, &refs[1], mbx*8, mby*8, cm, 8, 8, rnd, clip)
+	mcHalf(d.cr, d.cs, &refs[2], mbx*8, mby*8, cm, 8, 8, rnd, clip)
 }
 
 func (f *frame) addBlock(i, mbx, mby int, fieldDCT bool, b *[64]int32) {
@@ -151,23 +164,22 @@ func (p *plane) field(parity bool) plane {
 
 func div2Round(v int32) int32 { return v>>1 | v&1 }
 
-func (f *frame) predictField(refs *[3]plane, mbx, mby int, fmv [2]mv, fsel [2]bool, rnd int, qpel bool, y *[256]uint8, c *[2][64]uint8) {
+func (f *frame) predictField(refs *[3]plane, mbx, mby int, fmv [2]mv, fsel [2]bool, rnd int, qpel bool, d mbDst) {
 	for k := range 2 {
 		m := fmv[k]
 		luma := refs[0].field(fsel[k])
 		if qpel {
-			mcQpel(y[k*16:], 32, &luma, mbx*16, mby*8, m, 8, 8, rnd, false)
-			mcQpel(y[k*16+8:], 32, &luma, mbx*16+8, mby*8, m, 8, 8, rnd, false)
+			mcQpel(d.y[k*d.ys:], 2*d.ys, &luma, mbx*16, mby*8, m, 8, 8, rnd, false)
+			mcQpel(d.y[k*d.ys+8:], 2*d.ys, &luma, mbx*16+8, mby*8, m, 8, 8, rnd, false)
 		} else {
-			mcHalf(y[k*16:], 32, &luma, mbx*16, mby*8, m, 16, 8, rnd, false)
+			mcHalf(d.y[k*d.ys:], 2*d.ys, &luma, mbx*16, mby*8, m, 16, 8, rnd, false)
 		}
 		cm := mv{div2Round(m.x), div2Round(m.y)}
 		if qpel {
 			cm = mv{div2Round(m.x / 2), div2Round(m.y >> 1)}
 		}
-		for p := range 2 {
-			cp := refs[1+p].field(fsel[k])
-			mcHalf(c[p][k*8:], 16, &cp, mbx*8, mby*4, cm, 8, 4, rnd, false)
-		}
+		cb, cr := refs[1].field(fsel[k]), refs[2].field(fsel[k])
+		mcHalf(d.cb[k*d.cs:], 2*d.cs, &cb, mbx*8, mby*4, cm, 8, 4, rnd, false)
+		mcHalf(d.cr[k*d.cs:], 2*d.cs, &cr, mbx*8, mby*4, cm, 8, 4, rnd, false)
 	}
 }

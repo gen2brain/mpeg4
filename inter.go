@@ -1,5 +1,7 @@
 package mpeg4
 
+import "encoding/binary"
+
 type mv struct{ x, y int32 }
 
 var lutMVD = newLUT(13, mvdCodes[:])
@@ -169,46 +171,88 @@ func mcHalf(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 		ix, iy = min(ref.clipW, ix), min(ref.clipH, iy)
 		hx, hy = hx && ix != ref.clipW, hy && iy != ref.clipH
 	}
-	r := int32(rnd)
-	inside := ix >= 0 && iy >= 0 && ix+w+1 <= ref.width && iy+h+1 <= ref.height
+	var src []uint8
+	stride := ref.stride
+	var tmp [17 * 17]uint8
+	if ix >= 0 && iy >= 0 && ix+w+1 <= ref.width && iy+h+1 <= ref.height {
+		src = ref.pix[iy*stride+ix:]
+	} else {
+		ref.block(tmp[:], 17, ix, iy, w+1, h+1)
+		src, stride = tmp[:], 17
+	}
+	switch {
+	case hx && hy:
+		putHV(dst, dstride, src, stride, w, h, rnd)
+	case hx:
+		putH(dst, dstride, src, stride, w, h, rnd)
+	case hy:
+		putV(dst, dstride, src, stride, w, h, rnd)
+	default:
+		putCopy(dst, dstride, src, stride, w, h)
+	}
+}
+
+func putCopy(dst []uint8, dstride int, src []uint8, stride, w, h int) {
+	_, _ = dst[(h-1)*dstride+w-1], src[(h-1)*stride+w-1]
+	for j := range h {
+		d, s := dst[j*dstride:], src[j*stride:]
+		binary.LittleEndian.PutUint64(d, binary.LittleEndian.Uint64(s))
+		if w == 16 {
+			binary.LittleEndian.PutUint64(d[8:], binary.LittleEndian.Uint64(s[8:]))
+		}
+	}
+}
+
+func (p *plane) block(dst []uint8, dstride, x, y, w, h int) {
 	for j := range h {
 		row := dst[j*dstride : j*dstride+w]
-		for i := range row {
-			var a, b, c, d int32
-			if inside {
-				o := (iy+j)*ref.stride + ix + i
-				a = int32(ref.pix[o])
-				if hx {
-					b = int32(ref.pix[o+1])
-				}
-				if hy {
-					c = int32(ref.pix[o+ref.stride])
-				}
-				if hx && hy {
-					d = int32(ref.pix[o+ref.stride+1])
-				}
-			} else {
-				a = ref.fetch(ix+i, iy+j)
-				if hx {
-					b = ref.fetch(ix+i+1, iy+j)
-				}
-				if hy {
-					c = ref.fetch(ix+i, iy+j+1)
-				}
-				if hx && hy {
-					d = ref.fetch(ix+i+1, iy+j+1)
-				}
+		if p.frame != nil {
+			for i := range row {
+				row[i] = uint8(p.fetch(x+i, y+j))
 			}
-			switch {
-			case hx && hy:
-				row[i] = uint8((a + b + c + d + 2 - r) >> 2)
-			case hx:
-				row[i] = uint8((a + b + 1 - r) >> 1)
-			case hy:
-				row[i] = uint8((a + c + 1 - r) >> 1)
-			default:
-				row[i] = uint8(a)
-			}
+			continue
+		}
+		yy := max(0, min(p.height-1, y+j))
+		src := p.pix[yy*p.stride : yy*p.stride+p.width]
+		lo, hi := min(max(0, -x), w), max(0, min(w, p.width-x))
+		for i := 0; i < lo; i++ {
+			row[i] = src[0]
+		}
+		if hi > lo {
+			copy(row[lo:hi], src[x+lo:x+hi])
+		}
+		for i := max(hi, lo); i < w; i++ {
+			row[i] = src[p.width-1]
+		}
+	}
+}
+
+func putH(dst []uint8, dstride int, src []uint8, stride, w, h, rnd int) {
+	r := uint16(1 - rnd)
+	for j := range h {
+		d, s := dst[j*dstride:j*dstride+w], src[j*stride:j*stride+w+1]
+		for i := range d {
+			d[i] = uint8((uint16(s[i]) + uint16(s[i+1]) + r) >> 1)
+		}
+	}
+}
+
+func putV(dst []uint8, dstride int, src []uint8, stride, w, h, rnd int) {
+	r := uint16(1 - rnd)
+	for j := range h {
+		d, s, t := dst[j*dstride:j*dstride+w], src[j*stride:j*stride+w], src[(j+1)*stride:(j+1)*stride+w]
+		for i := range d {
+			d[i] = uint8((uint16(s[i]) + uint16(t[i]) + r) >> 1)
+		}
+	}
+}
+
+func putHV(dst []uint8, dstride int, src []uint8, stride, w, h, rnd int) {
+	r := uint16(2 - rnd)
+	for j := range h {
+		d, s, t := dst[j*dstride:j*dstride+w], src[j*stride:j*stride+w+1], src[(j+1)*stride:(j+1)*stride+w+1]
+		for i := range d {
+			d[i] = uint8((uint16(s[i]) + uint16(s[i+1]) + uint16(t[i]) + uint16(t[i+1]) + r) >> 2)
 		}
 	}
 }
@@ -231,18 +275,45 @@ func readCoefs(br *bitReader, mode int, pos int, inv *[64]uint8, qf *[64]int32) 
 }
 
 func decodeInterBlock(br *bitReader, qp int32, altScan bool, mode int, quantMPEG bool, matrix *[64]uint8, out *[64]int32) error {
-	var qf [64]int32
+	*out = [64]int32{}
 	inv := &inverseScans[scanZZ]
 	if altScan {
 		inv = &inverseScans[scanV]
 	}
-	if err := readCoefs(br, mode, 0, inv, &qf); err != nil {
-		return err
+	even := 1 - qp&1
+	var sum int32
+	for pos := 0; ; pos++ {
+		last, run, level, err := readCoefEvent(br, mode, 1)
+		if err != nil {
+			return err
+		}
+		if pos += run; pos >= 64 {
+			return ErrInvalid
+		}
+		i := inv[pos]
+		q := max(-2048, min(2047, int32(level)))
+		var f int32
+		if quantMPEG {
+			s := int32(1)
+			if q < 0 {
+				s = -1
+			}
+			f = (2*q + s) * int32(matrix[i]) * qp / 16
+		} else {
+			f = (2*abs32(q)+1)*qp - even
+			if q < 0 {
+				f = -f
+			}
+		}
+		f = max(-2048, min(2047, f))
+		out[i] = f
+		sum += f
+		if last {
+			break
+		}
 	}
-	if quantMPEG {
-		dequantMPEG(&qf, out, matrix, qp, false, 0, true)
-	} else {
-		dequantH263(&qf, out, qp, false)
+	if quantMPEG && sum&1 == 0 {
+		out[63] ^= 1
 	}
 
 	return nil
@@ -296,67 +367,86 @@ func mcQpel(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 			iy, fy = ref.clipH, 0
 		}
 	}
+	w1, h1 := w+1, h+1
+	var src [17 * 17]int32
+	if ix >= 0 && iy >= 0 && ix+w1 <= ref.width && iy+h1 <= ref.height {
+		for j := range h1 {
+			row := ref.pix[(iy+j)*ref.stride+ix:][:w1]
+			for i, v := range row {
+				src[j*17+i] = int32(v)
+			}
+		}
+	} else {
+		for j := range h1 {
+			for i := range w1 {
+				src[j*17+i] = ref.fetch(ix+i, iy+j)
+			}
+		}
+	}
 	if fx == 0 && fy == 0 {
 		for j := range h {
 			row := dst[j*dstride : j*dstride+w]
 			for i := range row {
-				row[i] = uint8(ref.fetch(ix+i, iy+j))
+				row[i] = uint8(src[j*17+i])
 			}
 		}
 		return
 	}
 	rc := int32(rnd)
-	w1, h1 := w+1, h+1
-	var stage [17][16]int32
+	var stage [17 * 16]int32
 	var ext [23]int32
-	var half [16]int32
 	for r := range h1 {
-		for i := range w1 {
-			ext[3+i] = ref.fetch(ix+i, iy+r)
-		}
+		copy(ext[3:3+w1], src[r*17:r*17+w1])
 		for k := range 3 {
 			ext[2-k] = ext[3+k]
 			ext[3+w1+k] = ext[3+w1-1-k]
 		}
-		if fx != 0 {
-			for i := range w {
-				half[i] = qpelTap(ext[i:i+8], rc)
+		st := stage[r*16 : r*16+w]
+		switch fx {
+		case 0:
+			copy(st, ext[3:3+w])
+		case 1:
+			for i := range st {
+				st[i] = (ext[i+3] + qpelTap(ext[i:i+8], rc) + 1 - rc) >> 1
 			}
-		}
-		st := &stage[r]
-		for i := range w {
-			switch fx {
-			case 0:
-				st[i] = ext[i+3]
-			case 1:
-				st[i] = (ext[i+3] + half[i] + 1 - rc) >> 1
-			case 2:
-				st[i] = half[i]
-			default:
-				st[i] = (half[i] + ext[i+4] + 1 - rc) >> 1
+		case 2:
+			for i := range st {
+				st[i] = qpelTap(ext[i:i+8], rc)
+			}
+		default:
+			for i := range st {
+				st[i] = (qpelTap(ext[i:i+8], rc) + ext[i+4] + 1 - rc) >> 1
 			}
 		}
 	}
+	if fy == 0 {
+		for j := range h {
+			row := dst[j*dstride : j*dstride+w]
+			for i := range row {
+				row[i] = uint8(stage[j*16+i])
+			}
+		}
+		return
+	}
+	var rows [8]int
 	var col [8]int32
 	for j := range h {
+		for k := range 8 {
+			rows[k] = mirror(j+k-3, h1) * 16
+		}
 		row := dst[j*dstride : j*dstride+w]
 		for i := range row {
-			v := stage[j][i]
-			if fy != 0 {
-				for k := range 8 {
-					col[k] = stage[mirror(j+k-3, h1)][i]
-				}
-				l := qpelTap(col[:], rc)
-				switch fy {
-				case 1:
-					v = (v + l + 1 - rc) >> 1
-				case 2:
-					v = l
-				default:
-					v = (l + stage[j+1][i] + 1 - rc) >> 1
-				}
+			for k, o := range rows {
+				col[k] = stage[o+i]
 			}
-			row[i] = uint8(v)
+			l := qpelTap(col[:], rc)
+			switch fy {
+			case 1:
+				l = (stage[j*16+i] + l + 1 - rc) >> 1
+			case 3:
+				l = (l + stage[(j+1)*16+i] + 1 - rc) >> 1
+			}
+			row[i] = uint8(l)
 		}
 	}
 }

@@ -366,6 +366,27 @@ func forwardDCT(in *[64]float64) (out [64]float64) {
 	return out
 }
 
+func TestIslowDC(t *testing.T) {
+	for dc := int32(-2048); dc <= 2047; dc++ {
+		var got [64]int32
+		got[0] = dc
+		idctIslow(&got)
+		row := islow1D([8]int32{dc}, islowConst-islowPass1)
+		if dc == 0 || row == [8]int32{} {
+			row = [8]int32{}
+		}
+		for c := range row {
+			row[c] = dc << islowPass1
+		}
+		col := islow1D([8]int32{row[0]}, islowConst+islowPass1+3)
+		for k, v := range got {
+			if v != col[k/8] {
+				t.Fatalf("dc %d: sample %d is %d, want %d", dc, k, v, col[k/8])
+			}
+		}
+	}
+}
+
 func TestIDCTAccuracy(t *testing.T) {
 	if testing.Short() {
 		t.Skip("IEEE 1180 needs 10000 blocks per range")
@@ -605,6 +626,28 @@ func TestFieldClamp(t *testing.T) {
 		f := frame.field(c.parity)
 		if got := f.fetch(c.x, c.y); got != c.want {
 			t.Errorf("parity %v (%d,%d): %d, want %d", c.parity, c.x, c.y, got, c.want)
+		}
+	}
+}
+
+func TestPlaneBlock(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 4))
+	pix := make([]uint8, 48*40)
+	for i := range pix {
+		pix[i] = uint8(rng.IntN(256))
+	}
+	p := plane{pix, 48, 40, 40, 40, 40, nil, 0}
+	for range 5000 {
+		w, h := 1+rng.IntN(17), 1+rng.IntN(17)
+		x, y := rng.IntN(100)-30, rng.IntN(100)-30
+		var got [17 * 17]uint8
+		p.block(got[:], 17, x, y, w, h)
+		for j := range h {
+			for i := range w {
+				if want := uint8(p.fetch(x+i, y+j)); got[j*17+i] != want {
+					t.Fatalf("block %dx%d at (%d,%d): sample (%d,%d) %d, want %d", w, h, x, y, i, j, got[j*17+i], want)
+				}
+			}
 		}
 	}
 }
@@ -1044,4 +1087,42 @@ func TestConformanceFrames(t *testing.T) {
 			t.Errorf("%s: %d streams fully bit-exact, baseline %d", suite, full, baseline[suite])
 		}
 	}
+}
+
+func BenchmarkDecode(b *testing.B) {
+	path := os.Getenv("MPEG4_BENCH")
+	if path == "" {
+		b.Skip("MPEG4_BENCH not set")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	units := splitUnits(data)
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	frames := 0
+	for b.Loop() {
+		d := NewDecoder("")
+		for _, u := range units {
+			p, br, err := d.hs.unit(u)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if p == nil {
+				continue
+			}
+			t := d.vopTime(p)
+			if !p.coded {
+				continue
+			}
+			pics, err := d.decodeVOP(p, br, t, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			frames += len(pics)
+		}
+		frames += len(d.Flush())
+	}
+	b.ReportMetric(float64(frames)/b.Elapsed().Seconds(), "fps")
 }

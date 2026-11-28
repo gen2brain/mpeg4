@@ -133,19 +133,19 @@ func (g *warp) sample(ref *plane, f, gg int64, rc int64) uint8 {
 	return uint8(max(0, min(255, v)))
 }
 
-func (g *warp) predictMB(refs *[3]plane, mbx, mby, rnd int, y *[256]uint8, c *[2][64]uint8) {
+func (g *warp) predictMB(refs *[3]plane, mbx, mby, rnd int, d mbDst) {
 	rc := int64(rnd)
 	for j := range 16 {
 		for i := range 16 {
 			f, gg := g.luma(int64(mbx*16+i), int64(mby*16+j))
-			y[j*16+i] = g.sample(&refs[0], f, gg, rc)
+			d.y[j*d.ys+i] = g.sample(&refs[0], f, gg, rc)
 		}
 	}
 	for j := range 8 {
 		for i := range 8 {
 			f, gg := g.chroma(int64(mbx*8+i), int64(mby*8+j))
-			c[0][j*8+i] = g.sample(&refs[1], f, gg, rc)
-			c[1][j*8+i] = g.sample(&refs[2], f, gg, rc)
+			d.cb[j*d.cs+i] = g.sample(&refs[1], f, gg, rc)
+			d.cr[j*d.cs+i] = g.sample(&refs[2], f, gg, rc)
 		}
 	}
 }

@@ -1,5 +1,7 @@
 package mpeg4
 
+import "encoding/binary"
+
 type bitReader struct {
 	data []byte
 	pos  int
@@ -12,16 +14,20 @@ func (b *bitReader) bitsLeft() int { return len(b.data)*8 - b.pos }
 func (b *bitReader) overrun() bool { return b.pos > len(b.data)*8 }
 
 func (b *bitReader) peek(n int) uint32 {
-	var v uint64
 	p := b.pos >> 3
-	for i := range 5 {
-		v <<= 8
-		if p+i < len(b.data) {
-			v |= uint64(b.data[p+i])
+	var v uint64
+	if p >= 0 && p+8 <= len(b.data) {
+		v = binary.BigEndian.Uint64(b.data[p:])
+	} else {
+		for i := range 8 {
+			v <<= 8
+			if p+i >= 0 && p+i < len(b.data) {
+				v |= uint64(b.data[p+i])
+			}
 		}
 	}
 
-	return uint32(v << uint(24+b.pos&7) >> uint(64-n))
+	return uint32(v << uint(b.pos&7) >> uint(64-n))
 }
 
 func (b *bitReader) read(n int) uint32 {

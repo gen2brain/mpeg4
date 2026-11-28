@@ -145,8 +145,6 @@ func (d *Decoder) decodePartitioned(p *vop, br *bitReader, f, ref *frame) error 
 	mbs := d.dp[:total]
 	qp, thr := p.quant, p.intraDCThr
 	var blk [64]int32
-	var predY [256]uint8
-	var predC [2][64]uint8
 	for start := 0; start < total; {
 		if start > 0 {
 			if !packetFollows(br, p) {
@@ -291,12 +289,10 @@ func (d *Decoder) decodePartitioned(p *vop, br *bitReader, f, ref *frame) error 
 			mbx, mby := i%f.mbw, i/f.mbw
 			switch {
 			case mb.skipped && gmc != nil:
-				gmc.predictMB(&refs, mbx, mby, p.rounding, &predY, &predC)
-				f.putPrediction(mbx, mby, &predY, &predC)
+				gmc.predictMB(&refs, mbx, mby, p.rounding, f.dst(mbx, mby))
 				continue
 			case mb.skipped:
-				f.predictMB(&refs, mbx, mby, []mv{{}}, p.rounding, v.quarterSample, &predY, &predC)
-				f.putPrediction(mbx, mby, &predY, &predC)
+				f.predictMB(&refs, mbx, mby, []mv{{}}, p.rounding, v.quarterSample, f.dst(mbx, mby))
 				continue
 			case mb.mbType == mbIntra || mb.mbType == mbIntraQ:
 				c := intraCtx{mode: mode, qp: mb.qp, acPred: mb.acPred, useDCVLC: mb.useDCVLC, quantMPEG: v.quantType, matrix: &intraM, mismatch: true}
@@ -314,11 +310,10 @@ func (d *Decoder) decodePartitioned(p *vop, br *bitReader, f, ref *frame) error 
 				}
 				continue
 			case mb.mcsel:
-				gmc.predictMB(&refs, mbx, mby, p.rounding, &predY, &predC)
+				gmc.predictMB(&refs, mbx, mby, p.rounding, f.dst(mbx, mby))
 			default:
-				f.predictMB(&refs, mbx, mby, mb.mvs[:mb.n], p.rounding, v.quarterSample, &predY, &predC)
+				f.predictMB(&refs, mbx, mby, mb.mvs[:mb.n], p.rounding, v.quarterSample, f.dst(mbx, mby))
 			}
-			f.putPrediction(mbx, mby, &predY, &predC)
 			for k := range 6 {
 				if mb.cbp>>(5-k)&1 == 0 {
 					continue

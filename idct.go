@@ -47,7 +47,27 @@ func islow1D(in [8]int32, shift uint) (out [8]int32) {
 	return out
 }
 
+func acZero(b *[64]int32) bool {
+	var or int32
+	for _, v := range b[1:] {
+		or |= v
+	}
+
+	return or == 0
+}
+
+func fillDC(b *[64]int32) {
+	v := (b[0] + 4) >> 3
+	for i := range b {
+		b[i] = v
+	}
+}
+
 func idctIslow(b *[64]int32) {
+	if acZero(b) {
+		fillDC(b)
+		return
+	}
 	for r := range 8 {
 		row := (*[8]int32)(b[r*8:])
 		if row[1]|row[2]|row[3]|row[4]|row[5]|row[6]|row[7] == 0 {
