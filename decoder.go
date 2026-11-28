@@ -138,9 +138,9 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 		err = d.decodeShortVOP(p, br, cur, d.future)
 	case p.codingType == vopI:
 		err = d.decodeIntraVOP(p, br, cur)
-	case p.codingType == vopP && d.future != nil && !v.interlaced && v.obmcDisable:
+	case (p.codingType == vopP || p.codingType == vopS && v.sprite == spriteGMC) && d.future != nil && !v.interlaced && v.obmcDisable:
 		err = d.decodePVOP(p, br, cur, d.future)
-	case p.codingType == vopP && d.future == nil:
+	case p.codingType != vopI && d.future == nil:
 		err = ErrInvalid
 	default:
 		err = ErrUnsupported
@@ -182,6 +182,10 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 	}
 	c := intraCtx{qp: p.quant, altScan: p.altScan, quantMPEG: v.quantType, matrix: &intraM, mismatch: true}
 	refs := ref.planes(v.width, v.height)
+	var gmc *warp
+	if p.codingType == vopS {
+		gmc = newWarp(v, p)
+	}
 	thr := p.intraDCThr
 	var blk [64]int32
 	var predY [256]uint8
@@ -205,6 +209,14 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 			}
 			info := &f.info[mby*f.mbw+mbx]
 			*info = mbInfo{}
+			if skipped && gmc != nil {
+				m := gmc.averageMV(mbx, mby, v.quarterSample, p.fcodeFwd)
+				d.mvs.setMB(mbx, mby, m)
+				info.mvs = [4]mv{m, m, m, m}
+				gmc.predictMB(&refs, mbx, mby, p.rounding, &predY, &predC)
+				f.putPrediction(mbx, mby, &predY, &predC)
+				continue
+			}
 			if skipped {
 				info.skipped = true
 				d.mvs.setMB(mbx, mby, mv{})
@@ -214,6 +226,7 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 			}
 			mbType := mcbpc >> 2
 			intra := mbType == mbIntra || mbType == mbIntraQ
+			mcsel := gmc != nil && (mbType == mbInter || mbType == mbInterQ) && br.bit()
 			if intra {
 				c.acPred = br.bit()
 			}
@@ -250,6 +263,12 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 			if mbType == mbInter4V {
 				n = 4
 			}
+			if mcsel {
+				n = 0
+				m := gmc.averageMV(mbx, mby, v.quarterSample, p.fcodeFwd)
+				d.mvs.setMB(mbx, mby, m)
+				mvs = [4]mv{m, m, m, m}
+			}
 			for i := range n {
 				m, err := readMV(br, p.fcodeFwd, d.mvs.predict(mbx, mby, i))
 				if err != nil {
@@ -267,7 +286,11 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 				mvs[1], mvs[2], mvs[3] = mvs[0], mvs[0], mvs[0]
 			}
 			info.mvs = mvs
-			f.predictMB(&refs, mbx, mby, mvs[:n], p.rounding, v.quarterSample, &predY, &predC)
+			if mcsel {
+				gmc.predictMB(&refs, mbx, mby, p.rounding, &predY, &predC)
+			} else {
+				f.predictMB(&refs, mbx, mby, mvs[:n], p.rounding, v.quarterSample, &predY, &predC)
+			}
 			f.putPrediction(mbx, mby, &predY, &predC)
 			for i := range 6 {
 				if cbp>>(5-i)&1 == 0 {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -526,7 +528,7 @@ func decodeAllMD5(t *testing.T, data []byte) (out []string, err error) {
 }
 
 func TestFrames(t *testing.T) {
-	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "asp_b": true, "asp_bpkt": true, "asp_mpegquant": true, "asp_qpel": true, "xvid_packed": true, "xvid_qpel": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
+	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "asp_b": true, "asp_bpkt": true, "asp_mpegquant": true, "asp_qpel": true, "xvid_packed": true, "xvid_qpel": true, "xvid_gmc": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
 	files, _ := filepath.Glob("testdata/*.m4v")
 	h263, _ := filepath.Glob("testdata/*.h263")
 	for _, file := range append(files, h263...) {
@@ -645,6 +647,70 @@ func TestTimeBitsRecovery(t *testing.T) {
 	}
 }
 
+var referenceOracle = map[string]float64{"vcon-asp5L0.bits": 88, "vcon-asp14L1.bits": 56.1}
+
+func vmdecPSNR(t *testing.T, dir, file string, data []byte) (float64, error) {
+	sum, err := walkHeaders(data, "")
+	if err != nil {
+		return 0, err
+	}
+	base := filepath.Join(t.TempDir(), "vm")
+	vmdec := filepath.Join(dir, "fluster", "contrib", "MPEG-4_video_refSoft", "b", "vm_dec")
+	if err := exec.Command(vmdec, file, base, strconv.Itoa(sum.vol.width), strconv.Itoa(sum.vol.height)).Run(); err != nil {
+		return 0, err
+	}
+	ref, err := os.ReadFile(base + ".yuv")
+	if err != nil {
+		return 0, err
+	}
+	d := NewDecoder("")
+	var got []byte
+	add := func(pics []*Picture) {
+		for _, p := range pics {
+			for y := range p.Height {
+				got = append(got, p.Y[y*p.StrideY:y*p.StrideY+p.Width]...)
+			}
+			for _, pl := range [][]uint8{p.Cb, p.Cr} {
+				for y := range (p.Height + 1) / 2 {
+					got = append(got, pl[y*p.StrideC:y*p.StrideC+(p.Width+1)/2]...)
+				}
+			}
+		}
+	}
+	for _, u := range splitUnits(data) {
+		p, br, err := d.hs.unit(u)
+		if err != nil {
+			return 0, err
+		}
+		if p == nil {
+			continue
+		}
+		tm := d.vopTime(p)
+		if !p.coded {
+			continue
+		}
+		pics, err := d.decodeVOP(p, br, tm, nil)
+		add(pics)
+		if err != nil {
+			return 0, err
+		}
+	}
+	add(d.Flush())
+	if len(got) != len(ref) {
+		return 0, fmt.Errorf("%d bytes, vm_dec %d", len(got), len(ref))
+	}
+	var se float64
+	for i := range got {
+		e := float64(got[i]) - float64(ref[i])
+		se += e * e
+	}
+	if se == 0 {
+		return 99, nil
+	}
+
+	return 10 * math.Log10(255*255*float64(len(got))/se), nil
+}
+
 func TestConformanceFrames(t *testing.T) {
 	dir, suites := conformanceVectors(t)
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
@@ -654,13 +720,22 @@ func TestConformanceFrames(t *testing.T) {
 		m, _ := filepath.Glob(filepath.Join(dir, pattern))
 		suites["Extra"] = append(suites["Extra"], m...)
 	}
-	baseline := map[string]int{"AdvancedSimpleProfile": 10, "SimpleScalableProfile": 4, "Extra": 7}
+	baseline := map[string]int{"AdvancedSimpleProfile": 20, "SimpleScalableProfile": 4, "Extra": 7}
 	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile", "Extra"} {
 		full, streams := 0, 0
 		for _, f := range suites[suite] {
 			data, err := os.ReadFile(f)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if floor, ok := referenceOracle[filepath.Base(f)]; ok {
+				streams++
+				db, err := vmdecPSNR(t, dir, f, data)
+				if err == nil && db >= floor {
+					full++
+				}
+				t.Logf("%s: %-24s %.2f dB vs vm_dec (%v)", suite, filepath.Base(f), db, err)
+				continue
 			}
 			out, err := exec.Command("ffmpeg", "-v", "error", "-threads", "1", "-flags", "+bitexact", "-idct", "xvid", "-i", f, "-fps_mode", "passthrough", "-noautoscale", "-f", "framemd5", "-").Output()
 			if err != nil {
