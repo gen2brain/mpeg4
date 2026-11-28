@@ -1,5 +1,7 @@
 package mpeg4
 
+import "errors"
+
 const (
 	codeVOS      = 0xb0
 	codeVOSEnd   = 0xb1
@@ -91,6 +93,7 @@ type vol struct {
 	rvlc           bool
 	reducedRes     bool
 	quantPrecision int
+	shortHeader    bool
 }
 
 type visualObject struct {
@@ -305,6 +308,8 @@ func parseVOL(data []byte) (*vol, error) {
 	return v, nil
 }
 
+var errTimeMarker = errors.New("mpeg4: time increment marker")
+
 type gov struct {
 	hours, minutes, seconds int
 	closed, brokenLink      bool
@@ -384,7 +389,7 @@ func parseVOP(br *bitReader, v *vol) (*vop, error) {
 	}
 	p.timeInc = int(br.read(v.timeBits))
 	if !br.marker() {
-		return nil, ErrInvalid
+		return nil, errTimeMarker
 	}
 	if p.coded = br.bit(); !p.coded {
 		return p, nil
@@ -434,4 +439,55 @@ func parseVOP(br *bitReader, v *vol) (*vop, error) {
 	}
 
 	return p, nil
+}
+
+var shortFormats = [6][2]int{{}, {128, 96}, {176, 144}, {352, 288}, {704, 576}, {1408, 1152}}
+
+func shortVOL(format int) *vol {
+	w, h := shortFormats[format][0], shortFormats[format][1]
+
+	return &vol{
+		verID: 1, parW: 12, parH: 11, chromaFormat: 1, lowDelay: true, timeRes: 30000,
+		width: w, height: h, obmcDisable: true, resyncDisable: true, quantPrecision: 5, shortHeader: true,
+	}
+}
+
+func parseShortHeader(br *bitReader) (*vop, int, error) {
+	if br.read(22) != 0x20 {
+		return nil, 0, ErrInvalid
+	}
+	p := &vop{timeInc: int(br.read(8)), coded: true, fcodeFwd: 1}
+	if !br.marker() || br.bit() {
+		return nil, 0, ErrInvalid
+	}
+	br.skip(3)
+	format := int(br.read(3))
+	switch format {
+	case 0, 6:
+		return nil, 0, ErrInvalid
+	case 7:
+		return nil, 0, ErrUnsupported
+	}
+	if br.bit() {
+		p.codingType = vopP
+	}
+	if br.read(4) != 0 {
+		return nil, 0, ErrUnsupported
+	}
+	if p.quant = int(br.read(5)); p.quant == 0 {
+		return nil, 0, ErrInvalid
+	}
+	if br.bit() {
+		return nil, 0, ErrUnsupported
+	}
+	for br.bit() {
+		if br.skip(8); br.overrun() {
+			return nil, 0, ErrInvalid
+		}
+	}
+	if br.overrun() {
+		return nil, 0, ErrInvalid
+	}
+
+	return p, format, nil
 }

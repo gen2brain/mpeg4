@@ -147,6 +147,7 @@ type plane struct {
 	pix           []uint8
 	stride        int
 	width, height int
+	clipW, clipH  int
 }
 
 func (p *plane) fetch(x, y int) int32 {
@@ -156,9 +157,13 @@ func (p *plane) fetch(x, y int) int32 {
 	return int32(p.pix[y*p.stride+x])
 }
 
-func mcHalf(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int) {
+func mcHalf(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int, clip bool) {
 	ix, iy := x0+int(m.x>>1), y0+int(m.y>>1)
 	hx, hy := m.x&1 != 0, m.y&1 != 0
+	if clip {
+		ix, iy = min(ref.clipW, ix), min(ref.clipH, iy)
+		hx, hy = hx && ix != ref.clipW, hy && iy != ref.clipH
+	}
 	r := int32(rnd)
 	inside := ix >= 0 && iy >= 0 && ix+w+1 <= ref.width && iy+h+1 <= ref.height
 	for j := range h {
@@ -203,15 +208,16 @@ func mcHalf(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 	}
 }
 
-func decodeInterBlock(br *bitReader, qp int32, altScan, quantMPEG bool, matrix *[64]uint8, out *[64]int32) error {
-	var qf [64]int32
-	inv := &inverseScans[scanZZ]
-	if altScan {
-		inv = &inverseScans[scanV]
-	}
-	pos := 0
+func readCoefs(br *bitReader, short bool, pos int, inv *[64]uint8, qf *[64]int32) error {
 	for {
-		last, run, level, err := readACEvent(br, 1)
+		var last bool
+		var run, level int
+		var err error
+		if short {
+			last, run, level, err = readShortACEvent(br)
+		} else {
+			last, run, level, err = readACEvent(br, 1)
+		}
 		if err != nil {
 			return err
 		}
@@ -221,14 +227,45 @@ func decodeInterBlock(br *bitReader, qp int32, altScan, quantMPEG bool, matrix *
 		qf[inv[pos]] = max(-2048, min(2047, int32(level)))
 		pos++
 		if last {
-			break
+			return nil
 		}
+	}
+}
+
+func decodeInterBlock(br *bitReader, qp int32, altScan, short, quantMPEG bool, matrix *[64]uint8, out *[64]int32) error {
+	var qf [64]int32
+	inv := &inverseScans[scanZZ]
+	if altScan {
+		inv = &inverseScans[scanV]
+	}
+	if err := readCoefs(br, short, 0, inv, &qf); err != nil {
+		return err
 	}
 	if quantMPEG {
 		dequantMPEG(&qf, out, matrix, qp, false, 0, true)
 	} else {
 		dequantH263(&qf, out, qp, false)
 	}
+
+	return nil
+}
+
+func decodeShortIntraBlock(br *bitReader, coded bool, qp int32, out *[64]int32) error {
+	var qf [64]int32
+	dc := int32(br.read(8))
+	switch dc {
+	case 0, 128:
+		return ErrInvalid
+	case 255:
+		dc = 128
+	}
+	if coded {
+		if err := readCoefs(br, true, 1, &inverseScans[scanZZ], &qf); err != nil {
+			return err
+		}
+	}
+	dequantH263(&qf, out, qp, true)
+	out[0] = 8 * dc
 
 	return nil
 }

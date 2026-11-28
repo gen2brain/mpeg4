@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -68,6 +69,7 @@ func TestHeaders(t *testing.T) {
 		"sp_4mv":        func(v *vol, q quirks) bool { return v.width == 176 && v.height == 144 },
 		"sp_dp":         func(v *vol, q quirks) bool { return v.partitioned && !v.resyncDisable },
 		"sp_resync":     func(v *vol, q quirks) bool { return !v.partitioned && !v.resyncDisable },
+		"sp_odd":        func(v *vol, q quirks) bool { return v.width == 200 && v.height == 150 },
 		"asp_b":         func(v *vol, q quirks) bool { return !v.lowDelay },
 		"asp_qpel":      func(v *vol, q quirks) bool { return v.quarterSample },
 		"asp_mpegquant": func(v *vol, q quirks) bool { return v.quantType },
@@ -75,6 +77,7 @@ func TestHeaders(t *testing.T) {
 		"xvid_gmc":      func(v *vol, q quirks) bool { return v.sprite == spriteGMC && q.xvidBuild > 0 && q.xvidIDCT() },
 		"xvid_qpel":     func(v *vol, q quirks) bool { return v.quarterSample && q.xvidBuild > 0 },
 		"xvid_packed":   func(v *vol, q quirks) bool { return q.xvidBuild > 0 },
+		"xvid_odd":      func(v *vol, q quirks) bool { return v.width == 200 && v.height == 150 && q.xvidBuild > 0 },
 	}
 	files, _ := filepath.Glob("testdata/*.m4v")
 	if len(files) != len(check) {
@@ -99,12 +102,30 @@ func TestHeaders(t *testing.T) {
 		}
 		t.Logf("%s: %dx%d types I/P/B/S %v quirks %+v", name, sum.vol.width, sum.vol.height, sum.types, sum.quirks)
 	}
-	data, err := os.ReadFile("testdata/sh_qcif.h263")
-	if err != nil {
-		t.Fatal(err)
+	widths := map[string]int{"sh_qcif": 176, "sh_gob": 176, "sh_4cif": 704, "sh_sqcif": 128}
+	files, _ = filepath.Glob("testdata/*.h263")
+	if len(files) != len(widths) {
+		t.Fatalf("%d short-header streams in testdata, want %d", len(files), len(widths))
 	}
-	if !isShortHeader(data) {
-		t.Error("sh_qcif.h263: no short-header start")
+	for _, file := range files {
+		name := strings.TrimSuffix(filepath.Base(file), ".h263")
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pics := splitPictures(data)
+		for i, b := range pics {
+			var br bitReader
+			br.init(b)
+			_, format, err := parseShortHeader(&br)
+			if err != nil || shortFormats[format][0] != widths[name] {
+				t.Errorf("%s: picture %d: format %d, %v", name, i, format, err)
+				break
+			}
+		}
+		if frames := len(readFrameMD5(t, strings.TrimSuffix(file, ".h263")+".framemd5")); len(pics) != frames {
+			t.Errorf("%s: %d pictures, reference has %d frames", name, len(pics), frames)
+		}
 	}
 }
 
@@ -382,11 +403,15 @@ func TestIDCTAccuracy(t *testing.T) {
 }
 
 func TestConformanceIntra(t *testing.T) {
-	_, suites := conformanceVectors(t)
+	dir, suites := conformanceVectors(t)
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not on PATH")
 	}
-	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile"} {
+	for _, pattern := range []string{"fate/*.h263", "fate/*.m4v", "x/intel/base_*.263"} {
+		m, _ := filepath.Glob(filepath.Join(dir, pattern))
+		suites["Extra"] = append(suites["Extra"], m...)
+	}
+	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile", "Extra"} {
 		match, refused, total := 0, 0, 0
 		for _, f := range suites[suite] {
 			data, err := os.ReadFile(f)
@@ -440,7 +465,8 @@ func TestConformanceIntra(t *testing.T) {
 
 func FuzzDecode(f *testing.F) {
 	files, _ := filepath.Glob("testdata/*.m4v")
-	for _, file := range files {
+	h263, _ := filepath.Glob("testdata/*.h263")
+	for _, file := range append(files, h263...) {
 		data, err := os.ReadFile(file)
 		if err != nil {
 			f.Fatal(err)
@@ -457,6 +483,18 @@ func decodeAllMD5(t *testing.T, data []byte) ([]string, error) {
 	d := NewDecoder("")
 	d.idct = idctXvid
 	var out []string
+	if isShortHeader(data) {
+		for _, b := range splitPictures(data) {
+			pics, err := d.Decode(b)
+			for _, pic := range pics {
+				out = append(out, pictureMD5(pic))
+			}
+			if err != nil {
+				return out, err
+			}
+		}
+		return out, nil
+	}
 	for _, u := range splitUnits(data) {
 		p, br, err := d.hs.unit(u)
 		if err != nil {
@@ -476,15 +514,16 @@ func decodeAllMD5(t *testing.T, data []byte) ([]string, error) {
 }
 
 func TestFrames(t *testing.T) {
-	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true}
+	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
 	files, _ := filepath.Glob("testdata/*.m4v")
-	for _, file := range files {
-		name := strings.TrimSuffix(filepath.Base(file), ".m4v")
+	h263, _ := filepath.Glob("testdata/*.h263")
+	for _, file := range append(files, h263...) {
+		name := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
 		data, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ref := readFrameMD5(t, strings.TrimSuffix(file, ".m4v")+".framemd5")
+		ref := readFrameMD5(t, strings.TrimSuffix(file, filepath.Ext(file))+".framemd5")
 		got, err := decodeAllMD5(t, data)
 		match := 0
 		for match < len(got) && match < len(ref) && got[match] == refMD5(ref[match]) {
@@ -497,19 +536,89 @@ func TestFrames(t *testing.T) {
 	}
 }
 
+func TestMCBPCStuffing(t *testing.T) {
+	for _, c := range []struct {
+		bits    string
+		mcbpc   int
+		skipped bool
+	}{
+		{"0" + "000000001" + "0" + "1", mbInter << 2, false},
+		{"0" + "000000001" + "1", 0, true},
+		{"0" + "000000001" + "0" + "000000001" + "0" + "00011", mbIntra << 2, false},
+	} {
+		data := make([]byte, (len(c.bits)+7)/8+4)
+		for i, b := range c.bits {
+			if b == '1' {
+				data[i>>3] |= 0x80 >> (i & 7)
+			}
+		}
+		var br bitReader
+		br.init(data)
+		mcbpc, skipped, err := readMCBPCP(&br)
+		if err != nil || mcbpc != c.mcbpc || skipped != c.skipped || br.pos != len(c.bits) {
+			t.Errorf("%s: mcbpc %d skipped %v at bit %d (%v), want %d %v at %d", c.bits, mcbpc, skipped, br.pos, err, c.mcbpc, c.skipped, len(c.bits))
+		}
+	}
+}
+
+func TestTimeBitsRecovery(t *testing.T) {
+	data, err := os.ReadFile("testdata/sp_qcif.m4v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = slices.Clone(data)
+	patched := 0
+	for _, u := range splitUnits(data) {
+		if u.code < 0x20 || u.code > 0x2f {
+			continue
+		}
+		var br bitReader
+		br.init(u.data)
+		for o := 1; o+17 <= len(u.data)*8; o++ {
+			br.pos = o - 1
+			if br.read(18) != 1<<17|25<<1|1 {
+				continue
+			}
+			for k := range 16 {
+				bit := byte(5>>(15-k)&1) << (7 - (o+k)&7)
+				u.data[(o+k)>>3] = u.data[(o+k)>>3]&^(1<<(7-(o+k)&7)) | bit
+			}
+			patched++
+			break
+		}
+	}
+	if patched == 0 {
+		t.Fatal("no VOL time resolution found")
+	}
+	ref := readFrameMD5(t, "testdata/sp_qcif.framemd5")
+	got, err := decodeAllMD5(t, data)
+	if err != nil || len(got) != len(ref) {
+		t.Fatalf("%d/%d frames: %v", len(got), len(ref), err)
+	}
+	for i := range got {
+		if got[i] != refMD5(ref[i]) {
+			t.Fatalf("frame %d differs", i)
+		}
+	}
+}
+
 func TestConformanceFrames(t *testing.T) {
-	_, suites := conformanceVectors(t)
+	dir, suites := conformanceVectors(t)
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not on PATH")
 	}
-	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile"} {
+	for _, pattern := range []string{"fate/*.h263", "fate/*.m4v", "x/intel/base_*.263"} {
+		m, _ := filepath.Glob(filepath.Join(dir, pattern))
+		suites["Extra"] = append(suites["Extra"], m...)
+	}
+	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile", "Extra"} {
 		full, streams := 0, 0
 		for _, f := range suites[suite] {
 			data, err := os.ReadFile(f)
 			if err != nil {
 				t.Fatal(err)
 			}
-			out, err := exec.Command("ffmpeg", "-v", "error", "-threads", "1", "-flags", "+bitexact", "-idct", "xvid", "-i", f, "-fps_mode", "passthrough", "-f", "framemd5", "-").Output()
+			out, err := exec.Command("ffmpeg", "-v", "error", "-threads", "1", "-flags", "+bitexact", "-idct", "xvid", "-i", f, "-fps_mode", "passthrough", "-noautoscale", "-f", "framemd5", "-").Output()
 			if err != nil {
 				continue
 			}

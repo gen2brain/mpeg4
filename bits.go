@@ -70,3 +70,23 @@ func splitUnits(b []byte) []unit {
 func isShortHeader(b []byte) bool {
 	return len(b) >= 3 && b[0] == 0 && b[1] == 0 && b[2]&0xfc == 0x80
 }
+
+func splitPictures(b []byte) [][]byte {
+	var pics [][]byte
+	start := -1
+	for i := 0; i+2 < len(b); i++ {
+		if !isShortHeader(b[i:]) {
+			continue
+		}
+		if start >= 0 {
+			pics = append(pics, b[start:i])
+		}
+		start = i
+		i += 2
+	}
+	if start >= 0 {
+		pics = append(pics, b[start:])
+	}
+
+	return pics
+}

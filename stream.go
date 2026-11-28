@@ -30,6 +30,9 @@ func (s *headerState) unit(u unit) (*vop, *bitReader, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		if s.vol != nil && s.vol.timeRes == v.timeRes {
+			v.timeBits = s.vol.timeBits
+		}
 		s.vol = v
 		s.quirks.fourcc(s.fourcc, v)
 	case u.code == codeGOV:
@@ -42,9 +45,26 @@ func (s *headerState) unit(u unit) (*vop, *bitReader, error) {
 		br := &bitReader{}
 		br.init(u.data)
 		p, err := parseVOP(br, s.vol)
+		if err == errTimeMarker {
+			p, err = s.guessTimeBits(br, u.data)
+		}
 
 		return p, br, err
 	}
 
 	return nil, nil, nil
+}
+
+func (s *headerState) guessTimeBits(br *bitReader, data []byte) (*vop, error) {
+	for n := 1; n <= 16; n++ {
+		v := *s.vol
+		v.timeBits = n
+		br.init(data)
+		if p, err := parseVOP(br, &v); err == nil && p.coded {
+			s.vol.timeBits = n
+			return p, nil
+		}
+	}
+
+	return nil, ErrInvalid
 }

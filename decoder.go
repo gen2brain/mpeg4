@@ -18,6 +18,9 @@ func NewDecoder(fourcc string) *Decoder {
 
 // Decode decodes the headers and VOPs in data and returns the pictures it completes.
 func (d *Decoder) Decode(data []byte) ([]*Picture, error) {
+	if isShortHeader(data) {
+		return d.decodeShort(data)
+	}
 	var pics []*Picture
 	for _, u := range splitUnits(data) {
 		p, br, err := d.hs.unit(u)
@@ -28,6 +31,26 @@ func (d *Decoder) Decode(data []byte) ([]*Picture, error) {
 			continue
 		}
 		pic, err := d.decodeVOP(p, br)
+		if err != nil {
+			return pics, err
+		}
+		pics = append(pics, pic)
+	}
+
+	return pics, nil
+}
+
+func (d *Decoder) decodeShort(data []byte) ([]*Picture, error) {
+	var pics []*Picture
+	for _, b := range splitPictures(data) {
+		var br bitReader
+		br.init(b)
+		p, format, err := parseShortHeader(&br)
+		if err != nil {
+			return pics, err
+		}
+		d.hs.vol = shortVOL(format)
+		pic, err := d.decodeVOP(p, &br)
 		if err != nil {
 			return pics, err
 		}
@@ -60,6 +83,8 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader) (*Picture, error) {
 	cur := d.spare
 	var err error
 	switch {
+	case v.shortHeader && (p.codingType == vopI || d.ref != nil):
+		err = d.decodeShortVOP(p, br, cur, d.ref)
 	case p.codingType == vopI:
 		err = d.decodeIntraVOP(p, br, cur)
 	case p.codingType == vopP && d.ref != nil && !v.interlaced && !v.quarterSample && v.obmcDisable:
@@ -78,9 +103,9 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader) (*Picture, error) {
 }
 
 func (f *frame) planes(w, h int) [3]plane {
-	cw, ch := (w+1)>>1, (h+1)>>1
+	lw, lh, cw, ch := 16*f.mbw, 16*f.mbh, 8*f.mbw, 8*f.mbh
 
-	return [3]plane{{f.y, f.strideY, w, h}, {f.cb, f.strideC, cw, ch}, {f.cr, f.strideC, cw, ch}}
+	return [3]plane{{f.y, f.strideY, lw, lh, w, h}, {f.cb, f.strideC, cw, ch, w >> 1, h >> 1}, {f.cr, f.strideC, cw, ch, w >> 1, h >> 1}}
 }
 
 func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
@@ -116,22 +141,15 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 				}
 				d.mvs.reset()
 			}
-			if br.bit() {
+			mcbpc, skipped, err := readMCBPCP(br)
+			if err != nil {
+				return err
+			}
+			if skipped {
 				d.mvs.setMB(mbx, mby, mv{})
 				f.predictMB(&refs, mbx, mby, []mv{{}}, p.rounding, &predY, &predC)
 				f.putPrediction(mbx, mby, &predY, &predC)
 				continue
-			}
-			var mcbpc int
-			for {
-				m, ok := lutMCBPCP.read(br)
-				if !ok {
-					return ErrInvalid
-				}
-				if m>>2 != mbStuffing {
-					mcbpc = m
-					break
-				}
 			}
 			mbType := mcbpc >> 2
 			intra := mbType == mbIntra || mbType == mbIntraQ
@@ -189,7 +207,7 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 				if cbp>>(5-i)&1 == 0 {
 					continue
 				}
-				if err := decodeInterBlock(br, int32(c.qp), p.altScan, v.quantType, &interM, &blk); err != nil {
+				if err := decodeInterBlock(br, int32(c.qp), p.altScan, false, v.quantType, &interM, &blk); err != nil {
 					return err
 				}
 				idct(&blk)
@@ -229,16 +247,9 @@ func (d *Decoder) decodeIntraVOP(p *vop, br *bitReader, f *frame) error {
 					d.grids[i].reset()
 				}
 			}
-			var mcbpc int
-			for {
-				m, ok := lutMCBPCI.read(br)
-				if !ok {
-					return ErrInvalid
-				}
-				if m>>2 != mbStuffing {
-					mcbpc = m
-					break
-				}
+			mcbpc, err := readMCBPCI(br)
+			if err != nil {
+				return err
 			}
 			c.acPred = br.bit()
 			cbpy, ok := lutCBPY.read(br)
@@ -262,6 +273,143 @@ func (d *Decoder) decodeIntraVOP(p *vop, br *bitReader, f *frame) error {
 				}
 				idct(&blk)
 				f.putIntraBlock(i, mbx, mby, fieldDCT, &blk)
+			}
+			if br.overrun() {
+				return ErrInvalid
+			}
+		}
+	}
+
+	return nil
+}
+
+func readMCBPCI(br *bitReader) (int, error) {
+	for {
+		m, ok := lutMCBPCI.read(br)
+		if !ok {
+			return 0, ErrInvalid
+		}
+		if m>>2 != mbStuffing {
+			return m, nil
+		}
+	}
+}
+
+func readMCBPCP(br *bitReader) (mcbpc int, skipped bool, err error) {
+	for {
+		if br.bit() {
+			return 0, true, nil
+		}
+		m, ok := lutMCBPCP.read(br)
+		if !ok {
+			return 0, false, ErrInvalid
+		}
+		if m>>2 != mbStuffing {
+			return m, false, nil
+		}
+	}
+}
+
+func gobFollows(br *bitReader) bool {
+	probe := *br
+	for probe.peek(17) != 1 {
+		if probe.pos&7 == 0 || probe.bit() {
+			return false
+		}
+	}
+	*br = probe
+
+	return true
+}
+
+func (d *Decoder) decodeShortVOP(p *vop, br *bitReader, f, ref *frame) error {
+	v := d.hs.vol
+	d.mvs.init(f.mbw, f.mbh)
+	idct := d.selectIDCT()
+	var refs [3]plane
+	if ref != nil {
+		refs = ref.planes(v.width, v.height)
+	}
+	gobRows := max(1, f.mbh/18)
+	qp := int32(p.quant)
+	var blk [64]int32
+	var predY [256]uint8
+	var predC [2][64]uint8
+	for mby := range f.mbh {
+		if gob := mby / gobRows; mby > 0 && mby%gobRows == 0 && gobFollows(br) {
+			br.skip(17)
+			if int(br.read(5)) != gob {
+				return ErrInvalid
+			}
+			br.skip(2)
+			if qp = int32(br.read(5)); qp == 0 {
+				return ErrInvalid
+			}
+			d.mvs.reset()
+		}
+		for mbx := range f.mbw {
+			var mcbpc int
+			var err error
+			if p.codingType == vopP {
+				var skipped bool
+				if mcbpc, skipped, err = readMCBPCP(br); err != nil {
+					return err
+				}
+				if skipped {
+					d.mvs.setMB(mbx, mby, mv{})
+					f.predictMB(&refs, mbx, mby, []mv{{}}, 0, &predY, &predC)
+					f.putPrediction(mbx, mby, &predY, &predC)
+					continue
+				}
+			} else if mcbpc, err = readMCBPCI(br); err != nil {
+				return err
+			}
+			mbType := mcbpc >> 2
+			if mbType == mbInter4V {
+				return ErrInvalid
+			}
+			intra := mbType == mbIntra || mbType == mbIntraQ
+			cbpy, ok := lutCBPY.read(br)
+			if !ok {
+				return ErrInvalid
+			}
+			if !intra {
+				cbpy = 15 - cbpy
+			}
+			if mbType == mbIntraQ || mbType == mbInterQ {
+				qp = max(1, min(31, qp+int32(dquantDeltas[br.read(2)])))
+			}
+			cbp := cbpy<<2 | mcbpc&3
+			if intra {
+				d.mvs.setMB(mbx, mby, mv{})
+				for i := range 6 {
+					if err := decodeShortIntraBlock(br, cbp>>(5-i)&1 != 0, qp, &blk); err != nil {
+						return err
+					}
+					idct(&blk)
+					f.putIntraBlock(i, mbx, mby, false, &blk)
+				}
+				if br.overrun() {
+					return ErrInvalid
+				}
+				continue
+			}
+			m, err := readMV(br, 1, d.mvs.predict(mbx, mby, 0))
+			if err != nil {
+				return err
+			}
+			d.mvs.setMB(mbx, mby, m)
+			f.predictMB(&refs, mbx, mby, []mv{m}, 0, &predY, &predC)
+			f.putPrediction(mbx, mby, &predY, &predC)
+			for i := range 6 {
+				if cbp>>(5-i)&1 == 0 {
+					continue
+				}
+				if err := decodeInterBlock(br, qp, false, true, false, nil, &blk); err != nil {
+					return err
+				}
+				idct(&blk)
+				f.addBlock(i, mbx, mby, &blk)
 			}
 			if br.overrun() {
 				return ErrInvalid

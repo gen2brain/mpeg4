@@ -214,3 +214,22 @@ func b2i(b bool) int {
 
 	return 0
 }
+
+func readShortACEvent(br *bitReader) (last bool, run, level int, err error) {
+	if br.peek(7) != 0b0000011 {
+		last, run, level, ok := readTcoef(br, 1)
+		if !ok {
+			return false, 0, 0, ErrInvalid
+		}
+		return last, run, level, nil
+	}
+	br.skip(7)
+	last = br.bit()
+	run = int(br.read(6))
+	level = int(int8(br.read(8)))
+	if level == 0 || level == -128 {
+		return false, 0, 0, ErrInvalid
+	}
+
+	return last, run, level, nil
+}
