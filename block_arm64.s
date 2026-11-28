@@ -38,3 +38,34 @@ add:
 	SUBS $1, R3, R3
 	BNE add
 	RET
+
+// func averageNEON(dst *uint8, dstride int, src *uint8, stride, w, h int)
+TEXT ·averageNEON(SB), NOSPLIT, $0-48
+	MOVD dst+0(FP), R0
+	MOVD dstride+8(FP), R1
+	MOVD src+16(FP), R2
+	MOVD stride+24(FP), R3
+	MOVD w+32(FP), R4
+	MOVD h+40(FP), R5
+	CMP $16, R4
+	BNE avg8
+avg16:
+	VLD1 (R0), [V0.B16]
+	VLD1 (R2), [V1.B16]
+	WORD $0x6e211400
+	VST1 [V0.B16], (R0)
+	ADD R1, R0, R0
+	ADD R3, R2, R2
+	SUBS $1, R5, R5
+	BNE avg16
+	RET
+avg8:
+	FMOVD (R0), F0
+	FMOVD (R2), F1
+	WORD $0x2e211400
+	FMOVD F0, (R0)
+	ADD R1, R0, R0
+	ADD R3, R2, R2
+	SUBS $1, R5, R5
+	BNE avg8
+	RET

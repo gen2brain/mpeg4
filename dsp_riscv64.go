@@ -2,7 +2,10 @@
 
 package mpeg4
 
-const mcVector = true
+const (
+	mcVector  = true
+	avgVector = true
+)
 
 //go:noescape
 func idctIslowRVV(b *[64]int32)

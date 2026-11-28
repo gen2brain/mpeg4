@@ -2,7 +2,10 @@
 
 package mpeg4
 
-const mcVector = false
+const (
+	mcVector  = false
+	avgVector = true
+)
 
 //go:noescape
 func idctIslowNEON(b *[64]int32)
@@ -34,10 +37,19 @@ func addBlockVector(dst []uint8, stride int, b *[64]int32) {
 	addBlockNEON(&dst[0], stride, b)
 }
 
+//go:noescape
+func averageNEON(dst *uint8, dstride int, src *uint8, stride, w, h int)
+
+func averageVector(dst []uint8, dstride int, src []uint8, stride, w, h int) {
+	_, _ = dst[(h-1)*dstride+w-1], src[(h-1)*stride+w-1]
+	averageNEON(&dst[0], dstride, &src[0], stride, w, h)
+}
+
 func dspInit() {
 	dspSets = append(dspSets, dspSet{"neon", func() {
 		islowKernel, xvidKernel = idctIslowNEON, idctXvidNEON
 		qpelKernel = qpelFilterVector
 		putBlockKernel, addBlockKernel = putBlockVector, addBlockVector
+		averageKernel = averageVector
 	}})
 }

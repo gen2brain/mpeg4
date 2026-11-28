@@ -2,6 +2,9 @@
 
 package mpeg4
 
-const mcVector = false
+const (
+	mcVector  = false
+	avgVector = false
+)
 
 func dspInit() {}

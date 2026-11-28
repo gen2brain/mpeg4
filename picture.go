@@ -98,7 +98,7 @@ func (f *frame) dst(mbx, mby int) mbDst {
 func tmpDst(y *[256]uint8, c *[2][64]uint8) mbDst { return mbDst{y[:], 16, c[0][:], c[1][:], 8} }
 
 func (d mbDst) average(y *[256]uint8, c *[2][64]uint8) {
-	if mcVector {
+	if avgVector {
 		averageKernel(d.y, d.ys, y[:], 16, 16, 16)
 		averageKernel(d.cb, d.cs, c[0][:], 8, 8, 8)
 		averageKernel(d.cr, d.cs, c[1][:], 8, 8, 8)
