@@ -1,8 +1,10 @@
 package mpeg4
 
 var (
-	islowKernel = islowGo
-	xvidKernel  = xvidGo
+	islowKernel   = islowGo
+	xvidKernel    = xvidGo
+	putHalfKernel = putHalfGo
+	averageKernel = averageGo
 )
 
 type dspSet struct {
@@ -22,4 +24,6 @@ func init() {
 func dspGo() {
 	islowKernel = islowGo
 	xvidKernel = xvidGo
+	putHalfKernel = putHalfGo
+	averageKernel = averageGo
 }

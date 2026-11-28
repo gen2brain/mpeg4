@@ -599,6 +599,34 @@ func TestFrames(t *testing.T) {
 	}
 }
 
+func TestGridGeneration(t *testing.T) {
+	var g predGrid
+	var m mvGrid
+	g.init(2, 2)
+	m.init(1, 1)
+	g.gen, m.gen = math.MaxUint32-1, math.MaxUint32-1
+	for range 3 {
+		g.cells[1].gen, m.cells[1] = g.gen, mvCell{mv{3, 4}, m.gen}
+		if g.at(1, 0) == nil {
+			t.Fatal("cell written in this packet is unavailable")
+		}
+		if v, ok := m.at(0, 1); !ok || v != (mv{3, 4}) {
+			t.Fatal("vector written in this packet is unavailable")
+		}
+		g.reset()
+		m.reset()
+		if g.at(1, 0) != nil {
+			t.Fatalf("cell from the previous packet is available at generation %d", g.gen)
+		}
+		if v, ok := m.at(0, 1); ok || v != (mv{}) {
+			t.Fatalf("vector from the previous packet is available at generation %d", m.gen)
+		}
+		if g.at(0, 0) != nil {
+			t.Fatalf("never written cell is available at generation %d", g.gen)
+		}
+	}
+}
+
 func TestMCClip(t *testing.T) {
 	pix := make([]uint8, 32*32)
 	for i := range pix {
@@ -610,11 +638,12 @@ func TestMCClip(t *testing.T) {
 		m    mv
 	}{{false, mv{17, 19}}, {false, mv{9, -3}}, {true, mv{33, 39}}, {true, mv{18, 5}}} {
 		var got, want [64]uint8
+		var sc mcScratch
 		mc, unit := mcHalf, int32(2)
 		if c.qpel {
 			mc, unit = mcQpel, 4
 		}
-		mc(got[:], 8, &ref, 12, 12, c.m, 8, 8, 0, true)
+		mc(&sc, got[:], 8, &ref, 12, 12, c.m, 8, 8, 0, true)
 		x, y := 12+int(c.m.x/unit), 12+int(c.m.y/unit)
 		m := c.m
 		if x >= 20 {
@@ -623,7 +652,7 @@ func TestMCClip(t *testing.T) {
 		if y >= 20 {
 			y, m.y = 20, 0
 		}
-		mc(want[:], 8, &ref, x, y, mv{m.x % unit, m.y % unit}, 8, 8, 0, false)
+		mc(&sc, want[:], 8, &ref, x, y, mv{m.x % unit, m.y % unit}, 8, 8, 0, false)
 		if got != want {
 			t.Errorf("qpel %v mv %v: clipped block differs", c.qpel, c.m)
 		}
@@ -1196,6 +1225,73 @@ func idctBlocks(rng *rand.Rand, n int) [][64]int32 {
 	}
 
 	return out
+}
+
+func TestMCKernels(t *testing.T) {
+	eachDSP(t, func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(7, 8))
+		src := make([]uint8, 40*40)
+		for range 3000 {
+			for i := range src {
+				src[i] = uint8(rng.IntN(256))
+				if rng.IntN(4) == 0 {
+					src[i] = 255
+				}
+			}
+			w, h := []int{8, 16}[rng.IntN(2)], []int{4, 8, 16}[rng.IntN(3)]
+			stride, dstride := w+1+rng.IntN(20), w+rng.IntN(20)
+			mode, rnd := rng.IntN(4), rng.IntN(2)
+			got, want := make([]uint8, h*dstride), make([]uint8, h*dstride)
+			for i := range got {
+				got[i] = uint8(rng.IntN(256))
+			}
+			copy(want, got)
+			putHalfKernel(got, dstride, src, stride, w, h, mode, rnd)
+			putHalfRef(want, dstride, src, stride, w, h, mode, rnd)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("putHalf w %d h %d mode %d rnd %d differs", w, h, mode, rnd)
+			}
+			putHalfGo(got, dstride, src, stride, w, h, mode, rnd)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("putHalfGo w %d h %d mode %d rnd %d differs", w, h, mode, rnd)
+			}
+			averageKernel(got, dstride, src, stride, w, h)
+			for j := range h {
+				for i := range w {
+					d := &want[j*dstride+i]
+					*d = uint8((int(*d) + int(src[j*stride+i]) + 1) >> 1)
+				}
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("average w %d h %d differs", w, h)
+			}
+			averageGo(got, dstride, src, stride, w, h)
+			averageGo(want, dstride, src, stride, w, h)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("averageGo w %d h %d differs", w, h)
+			}
+		}
+	})
+}
+
+func putHalfRef(dst []uint8, dstride int, src []uint8, stride, w, h, mode, rnd int) {
+	for j := range h {
+		for i := range w {
+			at := func(dx, dy int) int { return int(src[(j+dy)*stride+i+dx]) }
+			var v int
+			switch mode {
+			case 0:
+				v = at(0, 0)
+			case 1:
+				v = (at(0, 0) + at(1, 0) + 1 - rnd) >> 1
+			case 2:
+				v = (at(0, 0) + at(0, 1) + 1 - rnd) >> 1
+			default:
+				v = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2 - rnd) >> 2
+			}
+			dst[j*dstride+i] = uint8(v)
+		}
+	}
 }
 
 func TestIDCTKernels(t *testing.T) {

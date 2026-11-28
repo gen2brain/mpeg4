@@ -98,7 +98,7 @@ func divRound(n, d int32) int32 {
 }
 
 type neighbor struct {
-	ok  bool
+	gen uint32
 	qp  int32
 	dc  int32
 	row [7]int32
@@ -107,6 +107,7 @@ type neighbor struct {
 
 type predGrid struct {
 	w, h  int
+	gen   uint32
 	cells []neighbor
 }
 
@@ -116,21 +117,26 @@ func (g *predGrid) init(w, h int) {
 		g.cells = make([]neighbor, w*h)
 	}
 	g.cells = g.cells[:w*h]
-	clear(g.cells)
+	g.reset()
 }
 
 func (g *predGrid) at(x, y int) *neighbor {
 	if x < 0 || y < 0 || x >= g.w || y >= g.h {
 		return nil
 	}
-	if n := &g.cells[y*g.w+x]; n.ok {
+	if n := &g.cells[y*g.w+x]; n.gen == g.gen {
 		return n
 	}
 
 	return nil
 }
 
-func (g *predGrid) reset() { clear(g.cells) }
+func (g *predGrid) reset() {
+	if g.gen++; g.gen == 0 {
+		clear(g.cells)
+		g.gen = 1
+	}
+}
 
 type intraCtx struct {
 	mode      int
@@ -281,7 +287,7 @@ func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c 
 	}
 
 	n := &g.cells[y*g.w+x]
-	n.ok, n.qp, n.dc = true, qp, out[0]
+	n.gen, n.qp, n.dc = g.gen, qp, out[0]
 	for k := range 7 {
 		n.row[k] = qf[1+k]
 		n.col[k] = qf[8*(1+k)]

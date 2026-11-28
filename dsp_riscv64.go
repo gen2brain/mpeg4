@@ -2,12 +2,33 @@
 
 package mpeg4
 
+const mcVector = true
+
 //go:noescape
 func idctIslowRVV(b *[64]int32)
 
 //go:noescape
 func idctXvidRVV(b *[64]int32)
 
+//go:noescape
+func putHalfRVV(dst *uint8, dstride int, src *uint8, stride, w, h, mode, rnd int)
+
+//go:noescape
+func averageRVV(dst *uint8, dstride int, src *uint8, stride, w, h int)
+
+func putHalfVector(dst []uint8, dstride int, src []uint8, stride, w, h, mode, rnd int) {
+	_, _ = dst[(h-1)*dstride+w-1], src[(h-1+mode>>1)*stride+w-1+mode&1]
+	putHalfRVV(&dst[0], dstride, &src[0], stride, w, h, mode, rnd)
+}
+
+func averageVector(dst []uint8, dstride int, src []uint8, stride, w, h int) {
+	_, _ = dst[(h-1)*dstride+w-1], src[(h-1)*stride+w-1]
+	averageRVV(&dst[0], dstride, &src[0], stride, w, h)
+}
+
 func dspInit() {
-	dspSets = append(dspSets, dspSet{"rvv", func() { islowKernel, xvidKernel = idctIslowRVV, idctXvidRVV }})
+	dspSets = append(dspSets, dspSet{"rvv", func() {
+		islowKernel, xvidKernel = idctIslowRVV, idctXvidRVV
+		putHalfKernel, averageKernel = putHalfVector, averageVector
+	}})
 }

@@ -1,5 +1,7 @@
 package mpeg4
 
+import "encoding/binary"
+
 // Picture is a decoded picture in 8-bit 4:2:0.
 type Picture struct {
 	// Width and Height are the displayed size.
@@ -30,6 +32,7 @@ type frame struct {
 	strideY, strideC int
 	info             []mbInfo
 	pic              Picture
+	scratch          mcScratch
 }
 
 func newFrame(mbw, mbh int) *frame {
@@ -91,13 +94,15 @@ func (f *frame) dst(mbx, mby int) mbDst {
 func tmpDst(y *[256]uint8, c *[2][64]uint8) mbDst { return mbDst{y[:], 16, c[0][:], c[1][:], 8} }
 
 func (d mbDst) average(y *[256]uint8, c *[2][64]uint8) {
-	for r := range 16 {
-		average(d.y[r*d.ys:r*d.ys+16], y[r*16:r*16+16])
+	if mcVector {
+		averageKernel(d.y, d.ys, y[:], 16, 16, 16)
+		averageKernel(d.cb, d.cs, c[0][:], 8, 8, 8)
+		averageKernel(d.cr, d.cs, c[1][:], 8, 8, 8)
+		return
 	}
-	for r := range 8 {
-		average(d.cb[r*d.cs:r*d.cs+8], c[0][r*8:r*8+8])
-		average(d.cr[r*d.cs:r*d.cs+8], c[1][r*8:r*8+8])
-	}
+	averageGo(d.y, d.ys, y[:], 16, 16, 16)
+	averageGo(d.cb, d.cs, c[0][:], 8, 8, 8)
+	averageGo(d.cr, d.cs, c[1][:], 8, 8, 8)
 }
 
 func (f *frame) predictMB(refs *[3]plane, mbx, mby int, mvs []mv, rnd int, qpel bool, d mbDst) {
@@ -106,10 +111,10 @@ func (f *frame) predictMB(refs *[3]plane, mbx, mby int, mvs []mv, rnd int, qpel 
 		mc = mcQpel
 	}
 	if len(mvs) == 1 {
-		mc(d.y, d.ys, &refs[0], mbx*16, mby*16, mvs[0], 16, 16, rnd, false)
+		mc(&f.scratch, d.y, d.ys, &refs[0], mbx*16, mby*16, mvs[0], 16, 16, rnd, false)
 	} else {
 		for i, m := range mvs {
-			mc(d.y[(i>>1)*8*d.ys+(i&1)*8:], d.ys, &refs[0], mbx*16+(i&1)*8, mby*16+(i>>1)*8, m, 8, 8, rnd, true)
+			mc(&f.scratch, d.y[(i>>1)*8*d.ys+(i&1)*8:], d.ys, &refs[0], mbx*16+(i&1)*8, mby*16+(i>>1)*8, m, 8, 8, rnd, true)
 		}
 	}
 	var cm mv
@@ -123,8 +128,8 @@ func (f *frame) predictMB(refs *[3]plane, mbx, mby int, mvs []mv, rnd int, qpel 
 		cm = chromaMV(mvs)
 	}
 	clip := len(mvs) == 4
-	mcHalf(d.cb, d.cs, &refs[1], mbx*8, mby*8, cm, 8, 8, rnd, clip)
-	mcHalf(d.cr, d.cs, &refs[2], mbx*8, mby*8, cm, 8, 8, rnd, clip)
+	mcHalf(&f.scratch, d.cb, d.cs, &refs[1], mbx*8, mby*8, cm, 8, 8, rnd, clip)
+	mcHalf(&f.scratch, d.cr, d.cs, &refs[2], mbx*8, mby*8, cm, 8, 8, rnd, clip)
 }
 
 func (f *frame) addBlock(i, mbx, mby int, fieldDCT bool, b *[64]int32) {
@@ -150,9 +155,13 @@ func (f *frame) addBlock(i, mbx, mby int, fieldDCT bool, b *[64]int32) {
 	}
 }
 
-func average(dst, src []uint8) {
-	for i := range dst {
-		dst[i] = uint8((uint16(dst[i]) + uint16(src[i]) + 1) >> 1)
+func averageGo(dst []uint8, dstride int, src []uint8, stride, w, h int) {
+	_, _ = dst[(h-1)*dstride+w-1], src[(h-1)*stride+w-1]
+	for j := range h {
+		d, s := dst[j*dstride:], src[j*stride:]
+		for i := 0; i < w; i += 8 {
+			binary.LittleEndian.PutUint64(d[i:], avg8(binary.LittleEndian.Uint64(d[i:]), binary.LittleEndian.Uint64(s[i:]), 0))
+		}
 	}
 }
 
@@ -172,17 +181,17 @@ func (f *frame) predictField(refs *[3]plane, mbx, mby int, fmv [2]mv, fsel [2]bo
 		m := fmv[k]
 		luma := refs[0].field(fsel[k])
 		if qpel {
-			mcQpel(d.y[k*d.ys:], 2*d.ys, &luma, mbx*16, mby*8, m, 8, 8, rnd, false)
-			mcQpel(d.y[k*d.ys+8:], 2*d.ys, &luma, mbx*16+8, mby*8, m, 8, 8, rnd, false)
+			mcQpel(&f.scratch, d.y[k*d.ys:], 2*d.ys, &luma, mbx*16, mby*8, m, 8, 8, rnd, false)
+			mcQpel(&f.scratch, d.y[k*d.ys+8:], 2*d.ys, &luma, mbx*16+8, mby*8, m, 8, 8, rnd, false)
 		} else {
-			mcHalf(d.y[k*d.ys:], 2*d.ys, &luma, mbx*16, mby*8, m, 16, 8, rnd, false)
+			mcHalf(&f.scratch, d.y[k*d.ys:], 2*d.ys, &luma, mbx*16, mby*8, m, 16, 8, rnd, false)
 		}
 		cm := mv{div2Round(m.x), div2Round(m.y)}
 		if qpel {
 			cm = mv{div2Round(m.x / 2), div2Round(m.y >> 1)}
 		}
 		cb, cr := refs[1].field(fsel[k]), refs[2].field(fsel[k])
-		mcHalf(d.cb[k*d.cs:], 2*d.cs, &cb, mbx*8, mby*4, cm, 8, 4, rnd, false)
-		mcHalf(d.cr[k*d.cs:], 2*d.cs, &cr, mbx*8, mby*4, cm, 8, 4, rnd, false)
+		mcHalf(&f.scratch, d.cb[k*d.cs:], 2*d.cs, &cb, mbx*8, mby*4, cm, 8, 4, rnd, false)
+		mcHalf(&f.scratch, d.cr[k*d.cs:], 2*d.cs, &cr, mbx*8, mby*4, cm, 8, 4, rnd, false)
 	}
 }

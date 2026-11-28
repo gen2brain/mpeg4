@@ -7,12 +7,13 @@ type mv struct{ x, y int32 }
 var lutMVD = newLUT(13, mvdCodes[:])
 
 type mvCell struct {
-	v  mv
-	ok bool
+	v   mv
+	gen uint32
 }
 
 type mvGrid struct {
 	w, h  int
+	gen   uint32
 	cells []mvCell
 }
 
@@ -22,23 +23,30 @@ func (g *mvGrid) init(mbw, mbh int) {
 		g.cells = make([]mvCell, g.w*g.h)
 	}
 	g.cells = g.cells[:g.w*g.h]
-	clear(g.cells)
+	g.reset()
 }
 
-func (g *mvGrid) reset() { clear(g.cells) }
+func (g *mvGrid) reset() {
+	if g.gen++; g.gen == 0 {
+		clear(g.cells)
+		g.gen = 1
+	}
+}
 
 func (g *mvGrid) at(r, c int) (mv, bool) {
 	if r < 0 || c < 0 || r >= g.h || c >= g.w {
 		return mv{}, false
 	}
-	cell := g.cells[r*g.w+c]
+	if cell := g.cells[r*g.w+c]; cell.gen == g.gen {
+		return cell.v, true
+	}
 
-	return cell.v, cell.ok
+	return mv{}, false
 }
 
 func (g *mvGrid) set(mbx, mby, blk int, v mv) {
 	r, c := 2*mby+blk>>1, 2*mbx+blk&1
-	g.cells[r*g.w+c] = mvCell{v, true}
+	g.cells[r*g.w+c] = mvCell{v, g.gen}
 }
 
 func (g *mvGrid) setMB(mbx, mby int, v mv) {
@@ -164,7 +172,13 @@ func (p *plane) fetch(x, y int) int32 {
 	return int32(p.pix[y*p.stride+x])
 }
 
-func mcHalf(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int, clip bool) {
+type mcScratch struct {
+	edge  [17 * 17]uint8
+	src   [17 * 17]int32
+	stage [17 * 16]int32
+}
+
+func mcHalf(sc *mcScratch, dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int, clip bool) {
 	ix, iy := x0+int(m.x>>1), y0+int(m.y>>1)
 	hx, hy := m.x&1 != 0, m.y&1 != 0
 	if clip {
@@ -173,12 +187,22 @@ func mcHalf(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 	}
 	var src []uint8
 	stride := ref.stride
-	var tmp [17 * 17]uint8
 	if ix >= 0 && iy >= 0 && ix+w+1 <= ref.width && iy+h+1 <= ref.height {
 		src = ref.pix[iy*stride+ix:]
 	} else {
-		ref.block(tmp[:], 17, ix, iy, w+1, h+1)
-		src, stride = tmp[:], 17
+		ref.block(sc.edge[:], 17, ix, iy, w+1, h+1)
+		src, stride = sc.edge[:], 17
+	}
+	if mcVector {
+		mode := 0
+		if hx {
+			mode |= 1
+		}
+		if hy {
+			mode |= 2
+		}
+		putHalfKernel(dst, dstride, src, stride, w, h, mode, rnd)
+		return
 	}
 	switch {
 	case hx && hy:
@@ -186,6 +210,19 @@ func mcHalf(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 	case hx:
 		putH(dst, dstride, src, stride, w, h, rnd)
 	case hy:
+		putV(dst, dstride, src, stride, w, h, rnd)
+	default:
+		putCopy(dst, dstride, src, stride, w, h)
+	}
+}
+
+func putHalfGo(dst []uint8, dstride int, src []uint8, stride, w, h, mode, rnd int) {
+	switch mode {
+	case 3:
+		putHV(dst, dstride, src, stride, w, h, rnd)
+	case 1:
+		putH(dst, dstride, src, stride, w, h, rnd)
+	case 2:
 		putV(dst, dstride, src, stride, w, h, rnd)
 	default:
 		putCopy(dst, dstride, src, stride, w, h)
@@ -227,32 +264,53 @@ func (p *plane) block(dst []uint8, dstride, x, y, w, h int) {
 	}
 }
 
+const (
+	lowBits = 0x0303030303030303
+	keep7   = 0x7f7f7f7f7f7f7f7f
+	keep6   = 0x3f3f3f3f3f3f3f3f
+	ones    = 0x0101010101010101
+)
+
+func avg8(a, b uint64, rnd int) uint64 {
+	if rnd == 0 {
+		return a | b - (a^b)>>1&keep7
+	}
+
+	return a&b + (a^b)>>1&keep7
+}
+
+func avg4x8(a, b, c, d uint64, rnd int) uint64 {
+	lo := a&lowBits + b&lowBits + c&lowBits + d&lowBits + uint64(2-rnd)*ones
+	return a>>2&keep6 + b>>2&keep6 + c>>2&keep6 + d>>2&keep6 + lo>>2&lowBits
+}
+
 func putH(dst []uint8, dstride int, src []uint8, stride, w, h, rnd int) {
-	r := uint16(1 - rnd)
+	_, _ = dst[(h-1)*dstride+w-1], src[(h-1)*stride+w]
 	for j := range h {
-		d, s := dst[j*dstride:j*dstride+w], src[j*stride:j*stride+w+1]
-		for i := range d {
-			d[i] = uint8((uint16(s[i]) + uint16(s[i+1]) + r) >> 1)
+		d, s := dst[j*dstride:], src[j*stride:]
+		for i := 0; i < w; i += 8 {
+			binary.LittleEndian.PutUint64(d[i:], avg8(binary.LittleEndian.Uint64(s[i:]), binary.LittleEndian.Uint64(s[i+1:]), rnd))
 		}
 	}
 }
 
 func putV(dst []uint8, dstride int, src []uint8, stride, w, h, rnd int) {
-	r := uint16(1 - rnd)
+	_, _ = dst[(h-1)*dstride+w-1], src[h*stride+w-1]
 	for j := range h {
-		d, s, t := dst[j*dstride:j*dstride+w], src[j*stride:j*stride+w], src[(j+1)*stride:(j+1)*stride+w]
-		for i := range d {
-			d[i] = uint8((uint16(s[i]) + uint16(t[i]) + r) >> 1)
+		d, s, t := dst[j*dstride:], src[j*stride:], src[(j+1)*stride:]
+		for i := 0; i < w; i += 8 {
+			binary.LittleEndian.PutUint64(d[i:], avg8(binary.LittleEndian.Uint64(s[i:]), binary.LittleEndian.Uint64(t[i:]), rnd))
 		}
 	}
 }
 
 func putHV(dst []uint8, dstride int, src []uint8, stride, w, h, rnd int) {
-	r := uint16(2 - rnd)
+	_, _ = dst[(h-1)*dstride+w-1], src[h*stride+w]
+	le := binary.LittleEndian
 	for j := range h {
-		d, s, t := dst[j*dstride:j*dstride+w], src[j*stride:j*stride+w+1], src[(j+1)*stride:(j+1)*stride+w+1]
-		for i := range d {
-			d[i] = uint8((uint16(s[i]) + uint16(s[i+1]) + uint16(t[i]) + uint16(t[i+1]) + r) >> 2)
+		d, s, t := dst[j*dstride:], src[j*stride:], src[(j+1)*stride:]
+		for i := 0; i < w; i += 8 {
+			le.PutUint64(d[i:], avg4x8(le.Uint64(s[i:]), le.Uint64(s[i+1:]), le.Uint64(t[i:]), le.Uint64(t[i+1:]), rnd))
 		}
 	}
 }
@@ -356,7 +414,7 @@ func mirror(t, size int) int {
 	return t
 }
 
-func mcQpel(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int, clip bool) {
+func mcQpel(sc *mcScratch, dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int, clip bool) {
 	ix, iy := x0+int(m.x>>2), y0+int(m.y>>2)
 	fx, fy := int(m.x&3), int(m.y&3)
 	if clip {
@@ -370,13 +428,17 @@ func mcQpel(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 	w1, h1 := w+1, h+1
 	if fx == 0 && fy == 0 {
 		if ix >= 0 && iy >= 0 && ix+w <= ref.width && iy+h <= ref.height {
-			putCopy(dst, dstride, ref.pix[iy*ref.stride+ix:], ref.stride, w, h)
+			if mcVector {
+				putHalfKernel(dst, dstride, ref.pix[iy*ref.stride+ix:], ref.stride, w, h, 0, 0)
+			} else {
+				putCopy(dst, dstride, ref.pix[iy*ref.stride+ix:], ref.stride, w, h)
+			}
 		} else {
 			ref.block(dst, dstride, ix, iy, w, h)
 		}
 		return
 	}
-	var src [17 * 17]int32
+	src := &sc.src
 	if ix >= 0 && iy >= 0 && ix+w1 <= ref.width && iy+h1 <= ref.height {
 		for j := range h1 {
 			row := ref.pix[(iy+j)*ref.stride+ix:][:w1]
@@ -392,7 +454,7 @@ func mcQpel(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 		}
 	}
 	rc := int32(rnd)
-	var stage [17 * 16]int32
+	stage := &sc.stage
 	var ext [23]int32
 	for r := range h1 {
 		copy(ext[3:3+w1], src[r*17:r*17+w1])
