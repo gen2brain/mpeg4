@@ -2,6 +2,7 @@ package mpeg4
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/gen2brain/mpeg4/avi"
 )
 
 func readFrameMD5(t *testing.T, path string) []string {
@@ -625,6 +628,90 @@ func TestMCBPCStuffing(t *testing.T) {
 		mcbpc, skipped, err := readMCBPCP(&br)
 		if err != nil || mcbpc != c.mcbpc || skipped != c.skipped || br.pos != len(c.bits) {
 			t.Errorf("%s: mcbpc %d skipped %v at bit %d (%v), want %d %v at %d", c.bits, mcbpc, skipped, br.pos, err, c.mcbpc, c.skipped, len(c.bits))
+		}
+	}
+}
+
+func decodeAVIMD5(t *testing.T, path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := avi.Open(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	v := f.Video()
+	if v == nil || v.Video == nil {
+		t.Fatalf("%s: no video", path)
+	}
+	d := NewDecoder(v.Video.Compression)
+	d.idct = idctXvid
+	var out []string
+	hash := func(pics []*Picture) {
+		for _, p := range pics {
+			out = append(out, pictureMD5(p))
+		}
+	}
+	if len(v.Video.Extra) > 0 {
+		pics, err := d.Decode(v.Video.Extra)
+		if hash(pics); err != nil {
+			return out, err
+		}
+	}
+	var buf []byte
+	for i := range v.Len() {
+		smp, err := v.ReadSample(i, buf)
+		if err != nil {
+			return out, err
+		}
+		buf = smp.Data
+		pics, err := d.Decode(smp.Data)
+		if hash(pics); err != nil {
+			return out, err
+		}
+	}
+	hash(d.Flush())
+
+	return out, nil
+}
+
+func TestAVIFrames(t *testing.T) {
+	files, _ := filepath.Glob("avi/testdata/*.avi")
+	refs := map[string][]string{}
+	for _, f := range files {
+		for _, l := range readFrameMD5(t, strings.TrimSuffix(f, ".avi")+".framemd5") {
+			refs[f] = append(refs[f], refMD5(l))
+		}
+	}
+	if dir := os.Getenv("CONFORMANCE_DIR"); dir != "" {
+		fate, _ := filepath.Glob(filepath.Join(dir, "fate", "*.avi"))
+		for _, f := range fate {
+			es := filepath.Join(t.TempDir(), "es.m4v")
+			if err := exec.Command("ffmpeg", "-v", "error", "-i", f, "-map", "0:v", "-c", "copy", "-f", "m4v", es).Run(); err != nil {
+				t.Fatalf("%s: %v", f, err)
+			}
+			out, err := exec.Command("ffmpeg", "-v", "error", "-threads", "1", "-flags", "+bitexact", "-idct", "xvid", "-i", es, "-fps_mode", "passthrough", "-noautoscale", "-f", "framemd5", "-").Output()
+			if err != nil {
+				t.Fatalf("%s: %v", f, err)
+			}
+			for _, l := range strings.Split(string(out), "\n") {
+				if l != "" && !strings.HasPrefix(l, "#") {
+					refs[f] = append(refs[f], refMD5(l))
+				}
+			}
+			files = append(files, f)
+		}
+	}
+	for _, f := range files {
+		got, err := decodeAVIMD5(t, f)
+		match := 0
+		for match < len(got) && match < len(refs[f]) && got[match] == refs[f][match] {
+			match++
+		}
+		t.Logf("%s: %d/%d frames bit-exact (stopped: %v)", filepath.Base(f), match, len(refs[f]), err)
+		if err != nil || match != len(refs[f]) || len(got) != len(refs[f]) {
+			t.Errorf("%s: %d/%d frames bit-exact, %d decoded, %v", f, match, len(refs[f]), len(got), err)
 		}
 	}
 }
