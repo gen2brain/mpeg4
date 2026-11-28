@@ -368,6 +368,14 @@ func mcQpel(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 		}
 	}
 	w1, h1 := w+1, h+1
+	if fx == 0 && fy == 0 {
+		if ix >= 0 && iy >= 0 && ix+w <= ref.width && iy+h <= ref.height {
+			putCopy(dst, dstride, ref.pix[iy*ref.stride+ix:], ref.stride, w, h)
+		} else {
+			ref.block(dst, dstride, ix, iy, w, h)
+		}
+		return
+	}
 	var src [17 * 17]int32
 	if ix >= 0 && iy >= 0 && ix+w1 <= ref.width && iy+h1 <= ref.height {
 		for j := range h1 {
@@ -382,15 +390,6 @@ func mcQpel(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 				src[j*17+i] = ref.fetch(ix+i, iy+j)
 			}
 		}
-	}
-	if fx == 0 && fy == 0 {
-		for j := range h {
-			row := dst[j*dstride : j*dstride+w]
-			for i := range row {
-				row[i] = uint8(src[j*17+i])
-			}
-		}
-		return
 	}
 	rc := int32(rnd)
 	var stage [17 * 16]int32
@@ -428,23 +427,22 @@ func mcQpel(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 		}
 		return
 	}
-	var rows [8]int
-	var col [8]int32
+	var r [8][]int32
 	for j := range h {
 		for k := range 8 {
-			rows[k] = mirror(j+k-3, h1) * 16
+			o := mirror(j+k-3, h1) * 16
+			r[k] = stage[o : o+w]
 		}
 		row := dst[j*dstride : j*dstride+w]
+		cur, next := stage[j*16:j*16+w], stage[(j+1)*16:(j+1)*16+w]
 		for i := range row {
-			for k, o := range rows {
-				col[k] = stage[o+i]
-			}
-			l := qpelTap(col[:], rc)
+			acc := 160*(r[3][i]+r[4][i]) - 48*(r[2][i]+r[5][i]) + 24*(r[1][i]+r[6][i]) - 8*(r[0][i]+r[7][i])
+			l := max(0, min(255, (acc+128-rc)>>8))
 			switch fy {
 			case 1:
-				l = (stage[j*16+i] + l + 1 - rc) >> 1
+				l = (cur[i] + l + 1 - rc) >> 1
 			case 3:
-				l = (l + stage[(j+1)*16+i] + 1 - rc) >> 1
+				l = (l + next[i] + 1 - rc) >> 1
 			}
 			row[i] = uint8(l)
 		}

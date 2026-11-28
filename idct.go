@@ -68,6 +68,10 @@ func idctIslow(b *[64]int32) {
 		fillDC(b)
 		return
 	}
+	islowKernel(b)
+}
+
+func islowGo(b *[64]int32) {
 	for r := range 8 {
 		row := (*[8]int32)(b[r*8:])
 		if row[1]|row[2]|row[3]|row[4]|row[5]|row[6]|row[7] == 0 {

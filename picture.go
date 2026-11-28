@@ -29,6 +29,7 @@ type frame struct {
 	y, cb, cr        []uint8
 	strideY, strideC int
 	info             []mbInfo
+	pic              Picture
 }
 
 func newFrame(mbw, mbh int) *frame {
@@ -42,7 +43,9 @@ func newFrame(mbw, mbh int) *frame {
 }
 
 func (f *frame) picture() *Picture {
-	return &Picture{Width: f.width, Height: f.height, Y: f.y, Cb: f.cb, Cr: f.cr, StrideY: f.strideY, StrideC: f.strideC, SARWidth: f.parW, SARHeight: f.parH}
+	f.pic = Picture{Width: f.width, Height: f.height, Y: f.y, Cb: f.cb, Cr: f.cr, StrideY: f.strideY, StrideC: f.strideC, SARWidth: f.parW, SARHeight: f.parH}
+
+	return &f.pic
 }
 
 func clampPixel(v int32) uint8 {

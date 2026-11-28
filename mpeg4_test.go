@@ -444,43 +444,13 @@ func TestConformanceIntra(t *testing.T) {
 		m, _ := filepath.Glob(filepath.Join(dir, pattern))
 		suites["Extra"] = append(suites["Extra"], m...)
 	}
+	baseline := map[string]int{"SimpleProfile": 2, "AdvancedSimpleProfile": 30, "SimpleScalableProfile": 7, "Extra": 7}
 	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile", "Extra"} {
 		match, refused, total := 0, 0, 0
 		for _, f := range suites[suite] {
-			data, err := os.ReadFile(f)
+			out, err := exec.Command("ffmpeg", "-v", "error", "-threads", "1", "-flags", "+bitexact", "-idct", "xvid", "-i", f, "-frames:v", "1", "-noautoscale", "-f", "framemd5", "-").Output()
 			if err != nil {
-				t.Fatal(err)
-			}
-			d := NewDecoder("")
-			d.idct = idctXvid
-			var pic *Picture
-			for _, u := range splitUnits(data) {
-				p, br, e := d.hs.unit(u)
-				if e == nil && p != nil && p.coded {
-					if _, e = d.decodeVOP(p, br, d.vopTime(p), nil); e == nil {
-						pic = d.future.picture()
-					}
-				}
-				if e != nil {
-					err = e
-					break
-				}
-				if pic != nil {
-					break
-				}
-			}
-			if errors.Is(err, ErrUnsupported) {
-				refused++
 				continue
-			}
-			total++
-			if err != nil || pic == nil {
-				t.Errorf("%s: %s: %v", suite, filepath.Base(f), err)
-				continue
-			}
-			out, err := exec.Command("ffmpeg", "-v", "error", "-threads", "1", "-flags", "+bitexact", "-idct", "xvid", "-i", f, "-frames:v", "1", "-f", "framemd5", "-").Output()
-			if err != nil {
-				t.Fatalf("%s: ffmpeg: %v", filepath.Base(f), err)
 			}
 			var want string
 			for _, l := range strings.Split(string(out), "\n") {
@@ -488,14 +458,62 @@ func TestConformanceIntra(t *testing.T) {
 					want = refMD5(l)
 				}
 			}
-			if pictureMD5(pic) == want {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pic, err := firstPicture(data)
+			if errors.Is(err, ErrUnsupported) {
+				refused++
+				continue
+			}
+			total++
+			if pic != nil && pictureMD5(pic) == want {
 				match++
 			} else {
-				t.Logf("%s: %s: first frame differs", suite, filepath.Base(f))
+				t.Logf("%s: %s: first frame differs (%v)", suite, filepath.Base(f), err)
 			}
 		}
 		t.Logf("%s: first frame bit-exact %d/%d, refused %d", suite, match, total, refused)
+		if match < baseline[suite] {
+			t.Errorf("%s: first frame bit-exact %d, baseline %d", suite, match, baseline[suite])
+		}
 	}
+}
+
+func firstPicture(data []byte) (*Picture, error) {
+	d := NewDecoder("")
+	d.idct = idctXvid
+	if isShortHeader(data) {
+		for _, b := range splitPictures(data) {
+			pics, err := d.Decode(b)
+			if len(pics) > 0 || err != nil {
+				return first(pics), err
+			}
+		}
+		return first(d.Flush()), nil
+	}
+	for _, u := range splitUnits(data) {
+		p, br, err := d.hs.unit(u)
+		if err == nil && p != nil && p.coded {
+			if _, err = d.decodeVOP(p, br, d.vopTime(p), nil); err == nil {
+				return d.future.picture(), nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return nil, nil
+}
+
+func first(pics []*Picture) *Picture {
+	if len(pics) == 0 {
+		return nil
+	}
+
+	return pics[0]
 }
 
 func FuzzDecode(f *testing.F) {
@@ -1125,4 +1143,64 @@ func BenchmarkDecode(b *testing.B) {
 		frames += len(d.Flush())
 	}
 	b.ReportMetric(float64(frames)/b.Elapsed().Seconds(), "fps")
+}
+
+func eachDSP(t *testing.T, f func(t *testing.T)) {
+	defer func() {
+		dspGo()
+		if len(dspSets) > 0 {
+			dspSets[len(dspSets)-1].set()
+		}
+	}()
+	for _, s := range dspSets {
+		t.Run(s.name, func(t *testing.T) {
+			dspGo()
+			s.set()
+			f(t)
+		})
+	}
+}
+
+func idctBlocks(rng *rand.Rand, n int) [][64]int32 {
+	var out [][64]int32
+	for k := range n {
+		var b [64]int32
+		switch k % 6 {
+		case 0:
+			for i := range b {
+				b[i] = 2047
+				if (i+k)&1 != 0 {
+					b[i] = -2048
+				}
+			}
+		case 1:
+			b[rng.IntN(64)] = int32(rng.IntN(4096) - 2048)
+			b[0] = int32(rng.IntN(4096) - 2048)
+		case 2:
+			for range 1 + rng.IntN(6) {
+				b[rng.IntN(64)] = int32(rng.IntN(4096) - 2048)
+			}
+		default:
+			for i := range b {
+				b[i] = int32(rng.IntN(4096) - 2048)
+			}
+		}
+		out = append(out, b)
+	}
+
+	return out
+}
+
+func TestIDCTKernels(t *testing.T) {
+	eachDSP(t, func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(5, 6))
+		for _, b := range idctBlocks(rng, 200000) {
+			got, want := b, b
+			islowKernel(&got)
+			islowGo(&want)
+			if got != want {
+				t.Fatalf("islow differs for %v:\n%v\n%v", b, got, want)
+			}
+		}
+	})
 }

@@ -1,5 +1,7 @@
 package mpeg4
 
+import "math/bits"
+
 var (
 	scanZigzag = [64]uint8{
 		0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42,
@@ -173,37 +175,6 @@ func readIntraDC(br *bitReader, luma bool) (int32, error) {
 }
 
 func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c *intraCtx, given *int32, out *[64]int32) error {
-	var qfs [64]int32
-	pos := 0
-	if c.useDCVLC {
-		if given != nil {
-			qfs[0] = *given
-		} else {
-			v, err := readIntraDC(br, luma)
-			if err != nil {
-				return err
-			}
-			qfs[0] = v
-		}
-		pos = 1
-	}
-	if coded {
-		for {
-			last, run, level, err := readCoefEvent(br, c.mode, 0)
-			if err != nil {
-				return err
-			}
-			if pos += run; pos >= 64 {
-				return ErrInvalid
-			}
-			qfs[pos] = int32(level)
-			pos++
-			if last {
-				break
-			}
-		}
-	}
-
 	a, b, cc := g.at(x-1, y), g.at(x-1, y-1), g.at(x, y-1)
 	fa, fb, fc := int32(1024), int32(1024), int32(1024)
 	if a != nil {
@@ -225,11 +196,38 @@ func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c 
 	case c.acPred:
 		scan = scanV
 	}
-	var qf [64]int32
 	inv := &inverseScans[scan]
-	for n, v := range qfs {
-		if v != 0 {
-			qf[inv[n]] = v
+	var qf [64]int32
+	set := uint64(1)
+	pos := 0
+	if c.useDCVLC {
+		if given != nil {
+			qf[0] = *given
+		} else {
+			v, err := readIntraDC(br, luma)
+			if err != nil {
+				return err
+			}
+			qf[0] = v
+		}
+		pos = 1
+	}
+	if coded {
+		for {
+			last, run, level, err := readCoefEvent(br, c.mode, 0)
+			if err != nil {
+				return err
+			}
+			if pos += run; pos >= 64 {
+				return ErrInvalid
+			}
+			r := inv[pos]
+			qf[r] = max(-2048, min(2047, int32(level)))
+			set |= 1 << r
+			pos++
+			if last {
+				break
+			}
 		}
 	}
 
@@ -239,27 +237,47 @@ func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c 
 		qf[0] += divRound(fc, scaler)
 		if c.acPred && cc != nil {
 			for u := range 7 {
-				qf[1+u] += divRound(cc.row[u]*cc.qp, qp)
+				qf[1+u] = max(-2048, min(2047, qf[1+u]+divRound(cc.row[u]*cc.qp, qp)))
 			}
+			set |= 0xfe
 		}
 	} else {
 		qf[0] += divRound(fa, scaler)
 		if c.acPred && a != nil {
 			for v := range 7 {
-				qf[8*(1+v)] += divRound(a.col[v]*a.qp, qp)
+				qf[8*(1+v)] = max(-2048, min(2047, qf[8*(1+v)]+divRound(a.col[v]*a.qp, qp)))
 			}
+			set |= 0x0101010101010100
 		}
 	}
-	for i := range qf {
-		qf[i] = max(-2048, min(2047, qf[i]))
-	}
+	qf[0] = max(-2048, min(2047, qf[0]))
 
+	*out = [64]int32{}
 	dc := max(-2048, min(2047, qf[0]*scaler))
+	out[0] = dc
 	if c.quantMPEG {
-		dequantMPEG(&qf, out, c.matrix, qp, true, dc, c.mismatch)
+		sum := dc
+		for m := set &^ 1; m != 0; m &= m - 1 {
+			i := bits.TrailingZeros64(m)
+			f := max(-2048, min(2047, qf[i]*int32(c.matrix[i])*qp*2/16))
+			out[i] = f
+			sum += f
+		}
+		if c.mismatch && sum&1 == 0 {
+			out[63] ^= 1
+		}
 	} else {
-		dequantH263(&qf, out, qp, true)
-		out[0] = dc
+		even := 1 - qp&1
+		for m := set &^ 1; m != 0; m &= m - 1 {
+			i := bits.TrailingZeros64(m)
+			if q := qf[i]; q != 0 {
+				f := (2*abs32(q)+1)*qp - even
+				if q < 0 {
+					f = -f
+				}
+				out[i] = max(-2048, min(2047, f))
+			}
+		}
 	}
 
 	n := &g.cells[y*g.w+x]

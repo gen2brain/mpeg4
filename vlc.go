@@ -142,13 +142,15 @@ func makeRmax(codes []tcoefCode) (t [2][64]int8) {
 }
 
 func readTcoef(br *bitReader, table int) (last bool, run, level int, ok bool) {
-	e := lutTcoef[table][br.peek(tcoefLUTBits)]
+	w := br.peek(tcoefLUTBits + 1)
+	e := lutTcoef[table][w>>1]
 	if e == 0 {
 		return false, 0, 0, false
 	}
-	br.skip(int(e & 15))
+	n := int(e & 15)
+	br.skip(n + 1)
 	level = int(e >> 11)
-	if br.bit() {
+	if w>>(tcoefLUTBits-n)&1 != 0 {
 		level = -level
 	}
 
