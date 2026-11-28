@@ -526,7 +526,7 @@ func decodeAllMD5(t *testing.T, data []byte) (out []string, err error) {
 }
 
 func TestFrames(t *testing.T) {
-	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "asp_b": true, "asp_bpkt": true, "asp_mpegquant": true, "xvid_packed": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
+	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "asp_b": true, "asp_bpkt": true, "asp_mpegquant": true, "asp_qpel": true, "xvid_packed": true, "xvid_qpel": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
 	files, _ := filepath.Glob("testdata/*.m4v")
 	h263, _ := filepath.Glob("testdata/*.h263")
 	for _, file := range append(files, h263...) {
@@ -544,6 +544,37 @@ func TestFrames(t *testing.T) {
 		t.Logf("%-14s %d/%d frames bit-exact (stopped: %v)", name, match, len(ref), err)
 		if full[name] && match != len(ref) {
 			t.Errorf("%s: %d/%d frames bit-exact, first mismatch at frame %d (%v)", name, match, len(ref), match, err)
+		}
+	}
+}
+
+func TestMCClip(t *testing.T) {
+	pix := make([]uint8, 32*32)
+	for i := range pix {
+		pix[i] = uint8(i*37 + i/32*11)
+	}
+	ref := plane{pix, 32, 32, 32, 20, 20}
+	for _, c := range []struct {
+		qpel bool
+		m    mv
+	}{{false, mv{17, 19}}, {false, mv{9, -3}}, {true, mv{33, 39}}, {true, mv{18, 5}}} {
+		var got, want [64]uint8
+		mc, unit := mcHalf, int32(2)
+		if c.qpel {
+			mc, unit = mcQpel, 4
+		}
+		mc(got[:], 8, &ref, 12, 12, c.m, 8, 8, 0, true)
+		x, y := 12+int(c.m.x/unit), 12+int(c.m.y/unit)
+		m := c.m
+		if x >= 20 {
+			x, m.x = 20, 0
+		}
+		if y >= 20 {
+			y, m.y = 20, 0
+		}
+		mc(want[:], 8, &ref, x, y, mv{m.x % unit, m.y % unit}, 8, 8, 0, false)
+		if got != want {
+			t.Errorf("qpel %v mv %v: clipped block differs", c.qpel, c.m)
 		}
 	}
 }
@@ -623,6 +654,7 @@ func TestConformanceFrames(t *testing.T) {
 		m, _ := filepath.Glob(filepath.Join(dir, pattern))
 		suites["Extra"] = append(suites["Extra"], m...)
 	}
+	baseline := map[string]int{"AdvancedSimpleProfile": 10, "SimpleScalableProfile": 4, "Extra": 7}
 	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile", "Extra"} {
 		full, streams := 0, 0
 		for _, f := range suites[suite] {
@@ -652,5 +684,8 @@ func TestConformanceFrames(t *testing.T) {
 			t.Logf("%s: %-24s %4d/%-4d bit-exact (stopped: %v)", suite, filepath.Base(f), match, len(ref), derr)
 		}
 		t.Logf("%s: %d/%d streams fully bit-exact", suite, full, streams)
+		if full < baseline[suite] {
+			t.Errorf("%s: %d streams fully bit-exact, baseline %d", suite, full, baseline[suite])
+		}
 	}
 }

@@ -116,7 +116,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 		cur := d.bframe
 		cur.width, cur.height, cur.time = v.width, v.height, t
 		var err error
-		if !v.interlaced && !v.quarterSample {
+		if !v.interlaced {
 			err = d.decodeBVOP(p, br, cur, d.past, d.future)
 		} else {
 			err = ErrUnsupported
@@ -138,7 +138,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 		err = d.decodeShortVOP(p, br, cur, d.future)
 	case p.codingType == vopI:
 		err = d.decodeIntraVOP(p, br, cur)
-	case p.codingType == vopP && d.future != nil && !v.interlaced && !v.quarterSample && v.obmcDisable:
+	case p.codingType == vopP && d.future != nil && !v.interlaced && v.obmcDisable:
 		err = d.decodePVOP(p, br, cur, d.future)
 	case p.codingType == vopP && d.future == nil:
 		err = ErrInvalid
@@ -208,7 +208,7 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 			if skipped {
 				info.skipped = true
 				d.mvs.setMB(mbx, mby, mv{})
-				f.predictMB(&refs, mbx, mby, []mv{{}}, p.rounding, &predY, &predC)
+				f.predictMB(&refs, mbx, mby, []mv{{}}, p.rounding, v.quarterSample, &predY, &predC)
 				f.putPrediction(mbx, mby, &predY, &predC)
 				continue
 			}
@@ -267,7 +267,7 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 				mvs[1], mvs[2], mvs[3] = mvs[0], mvs[0], mvs[0]
 			}
 			info.mvs = mvs
-			f.predictMB(&refs, mbx, mby, mvs[:n], p.rounding, &predY, &predC)
+			f.predictMB(&refs, mbx, mby, mvs[:n], p.rounding, v.quarterSample, &predY, &predC)
 			f.putPrediction(mbx, mby, &predY, &predC)
 			for i := range 6 {
 				if cbp>>(5-i)&1 == 0 {
@@ -425,7 +425,7 @@ func (d *Decoder) decodeShortVOP(p *vop, br *bitReader, f, ref *frame) error {
 				}
 				if skipped {
 					d.mvs.setMB(mbx, mby, mv{})
-					f.predictMB(&refs, mbx, mby, []mv{{}}, 0, &predY, &predC)
+					f.predictMB(&refs, mbx, mby, []mv{{}}, 0, false, &predY, &predC)
 					f.putPrediction(mbx, mby, &predY, &predC)
 					continue
 				}
@@ -467,7 +467,7 @@ func (d *Decoder) decodeShortVOP(p *vop, br *bitReader, f, ref *frame) error {
 				return err
 			}
 			d.mvs.setMB(mbx, mby, m)
-			f.predictMB(&refs, mbx, mby, []mv{m}, 0, &predY, &predC)
+			f.predictMB(&refs, mbx, mby, []mv{m}, 0, false, &predY, &predC)
 			f.putPrediction(mbx, mby, &predY, &predC)
 			for i := range 6 {
 				if cbp>>(5-i)&1 == 0 {
@@ -538,7 +538,7 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 			idx := mby*f.mbw + mbx
 			col := &future.info[idx]
 			if col.skipped {
-				f.predictMB(&pastRefs, mbx, mby, []mv{{}}, 0, &predY, &predC)
+				f.predictMB(&pastRefs, mbx, mby, []mv{{}}, 0, v.quarterSample, &predY, &predC)
 				f.putPrediction(mbx, mby, &predY, &predC)
 				continue
 			}
@@ -581,12 +581,12 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 			}
 			switch mbType {
 			case bForward:
-				f.predictMB(&pastRefs, mbx, mby, []mv{mf}, 0, &predY, &predC)
+				f.predictMB(&pastRefs, mbx, mby, []mv{mf}, 0, v.quarterSample, &predY, &predC)
 			case bBackward:
-				f.predictMB(&futureRefs, mbx, mby, []mv{mb}, 0, &predY, &predC)
+				f.predictMB(&futureRefs, mbx, mby, []mv{mb}, 0, v.quarterSample, &predY, &predC)
 			case bInterpolated:
-				f.predictMB(&pastRefs, mbx, mby, []mv{mf}, 0, &predY, &predC)
-				f.predictMB(&futureRefs, mbx, mby, []mv{mb}, 0, &backY, &backC)
+				f.predictMB(&pastRefs, mbx, mby, []mv{mf}, 0, v.quarterSample, &predY, &predC)
+				f.predictMB(&futureRefs, mbx, mby, []mv{mb}, 0, v.quarterSample, &backY, &backC)
 			default:
 				var delta mv
 				if typed {
@@ -602,11 +602,11 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 					fw[k], bw[k] = directMV(col.mvs[k], delta, trb, trd)
 				}
 				n := 1
-				if col.four {
+				if col.four || v.quarterSample {
 					n = 4
 				}
-				f.predictMB(&pastRefs, mbx, mby, fw[:n], 0, &predY, &predC)
-				f.predictMB(&futureRefs, mbx, mby, bw[:n], 0, &backY, &backC)
+				f.predictMB(&pastRefs, mbx, mby, fw[:n], 0, v.quarterSample, &predY, &predC)
+				f.predictMB(&futureRefs, mbx, mby, bw[:n], 0, v.quarterSample, &backY, &backC)
 			}
 			if mbType == bInterpolated || mbType == bDirect {
 				average(predY[:], backY[:])

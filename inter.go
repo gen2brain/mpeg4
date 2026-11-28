@@ -269,3 +269,96 @@ func decodeShortIntraBlock(br *bitReader, coded bool, qp int32, out *[64]int32) 
 
 	return nil
 }
+
+func qpelTap(s []int32, rc int32) int32 {
+	acc := 160*(s[3]+s[4]) - 48*(s[2]+s[5]) + 24*(s[1]+s[6]) - 8*(s[0]+s[7])
+
+	return max(0, min(255, (acc+128-rc)>>8))
+}
+
+func mirror(t, size int) int {
+	switch {
+	case t < 0:
+		return -t - 1
+	case t >= size:
+		return 2*size - 1 - t
+	}
+
+	return t
+}
+
+func mcQpel(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int, clip bool) {
+	ix, iy := x0+int(m.x>>2), y0+int(m.y>>2)
+	fx, fy := int(m.x&3), int(m.y&3)
+	if clip {
+		if ix >= ref.clipW {
+			ix, fx = ref.clipW, 0
+		}
+		if iy >= ref.clipH {
+			iy, fy = ref.clipH, 0
+		}
+	}
+	if fx == 0 && fy == 0 {
+		for j := range h {
+			row := dst[j*dstride : j*dstride+w]
+			for i := range row {
+				row[i] = uint8(ref.fetch(ix+i, iy+j))
+			}
+		}
+		return
+	}
+	rc := int32(rnd)
+	w1, h1 := w+1, h+1
+	var stage [17][16]int32
+	var ext [23]int32
+	var half [16]int32
+	for r := range h1 {
+		for i := range w1 {
+			ext[3+i] = ref.fetch(ix+i, iy+r)
+		}
+		for k := range 3 {
+			ext[2-k] = ext[3+k]
+			ext[3+w1+k] = ext[3+w1-1-k]
+		}
+		if fx != 0 {
+			for i := range w {
+				half[i] = qpelTap(ext[i:i+8], rc)
+			}
+		}
+		st := &stage[r]
+		for i := range w {
+			switch fx {
+			case 0:
+				st[i] = ext[i+3]
+			case 1:
+				st[i] = (ext[i+3] + half[i] + 1 - rc) >> 1
+			case 2:
+				st[i] = half[i]
+			default:
+				st[i] = (half[i] + ext[i+4] + 1 - rc) >> 1
+			}
+		}
+	}
+	var col [8]int32
+	for j := range h {
+		row := dst[j*dstride : j*dstride+w]
+		for i := range row {
+			v := stage[j][i]
+			if fy != 0 {
+				for k := range 8 {
+					col[k] = stage[mirror(j+k-3, h1)][i]
+				}
+				l := qpelTap(col[:], rc)
+				switch fy {
+				case 1:
+					v = (v + l + 1 - rc) >> 1
+				case 2:
+					v = l
+				default:
+					v = (l + stage[j+1][i] + 1 - rc) >> 1
+				}
+			}
+			row[i] = uint8(v)
+		}
+	}
+}

@@ -67,15 +67,28 @@ func (f *frame) putIntraBlock(i, mbx, mby int, fieldDCT bool, b *[64]int32) {
 	}
 }
 
-func (f *frame) predictMB(refs *[3]plane, mbx, mby int, mvs []mv, rnd int, y *[256]uint8, c *[2][64]uint8) {
+func (f *frame) predictMB(refs *[3]plane, mbx, mby int, mvs []mv, rnd int, qpel bool, y *[256]uint8, c *[2][64]uint8) {
+	mc := mcHalf
+	if qpel {
+		mc = mcQpel
+	}
 	if len(mvs) == 1 {
-		mcHalf(y[:], 16, &refs[0], mbx*16, mby*16, mvs[0], 16, 16, rnd, false)
+		mc(y[:], 16, &refs[0], mbx*16, mby*16, mvs[0], 16, 16, rnd, false)
 	} else {
 		for i, m := range mvs {
-			mcHalf(y[(i>>1)*128+(i&1)*8:], 16, &refs[0], mbx*16+(i&1)*8, mby*16+(i>>1)*8, m, 8, 8, rnd, true)
+			mc(y[(i>>1)*128+(i&1)*8:], 16, &refs[0], mbx*16+(i&1)*8, mby*16+(i>>1)*8, m, 8, 8, rnd, true)
 		}
 	}
-	cm := chromaMV(mvs)
+	var cm mv
+	if qpel {
+		var half [4]mv
+		for i, m := range mvs {
+			half[i] = mv{m.x / 2, m.y / 2}
+		}
+		cm = chromaMV(half[:len(mvs)])
+	} else {
+		cm = chromaMV(mvs)
+	}
 	clip := len(mvs) == 4
 	mcHalf(c[0][:], 8, &refs[1], mbx*8, mby*8, cm, 8, 8, rnd, clip)
 	mcHalf(c[1][:], 8, &refs[2], mbx*8, mby*8, cm, 8, 8, rnd, clip)
