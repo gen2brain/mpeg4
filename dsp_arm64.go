@@ -2,4 +2,9 @@
 
 package mpeg4
 
-func dspInit() {}
+//go:noescape
+func idctIslowNEON(b *[64]int32)
+
+func dspInit() {
+	dspSets = append(dspSets, dspSet{"neon", func() { islowKernel = idctIslowNEON }})
+}
