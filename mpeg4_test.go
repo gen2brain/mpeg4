@@ -77,6 +77,7 @@ func TestHeaders(t *testing.T) {
 		"asp_qpel":      func(v *vol, q quirks) bool { return v.quarterSample },
 		"asp_mpegquant": func(v *vol, q quirks) bool { return v.quantType },
 		"asp_ilace":     func(v *vol, q quirks) bool { return v.interlaced && v.width == 352 },
+		"asp_iltff":     func(v *vol, q quirks) bool { return v.interlaced && v.quarterSample },
 		"xvid_gmc":      func(v *vol, q quirks) bool { return v.sprite == spriteGMC && q.xvidBuild > 0 && q.xvidIDCT() },
 		"xvid_qpel":     func(v *vol, q quirks) bool { return v.quarterSample && q.xvidBuild > 0 },
 		"xvid_packed":   func(v *vol, q quirks) bool { return q.xvidBuild > 0 },
@@ -528,7 +529,7 @@ func decodeAllMD5(t *testing.T, data []byte) (out []string, err error) {
 }
 
 func TestFrames(t *testing.T) {
-	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "asp_b": true, "asp_bpkt": true, "asp_mpegquant": true, "asp_qpel": true, "xvid_packed": true, "xvid_qpel": true, "xvid_gmc": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
+	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "asp_b": true, "asp_bpkt": true, "asp_mpegquant": true, "asp_qpel": true, "xvid_packed": true, "xvid_qpel": true, "xvid_gmc": true, "asp_ilace": true, "asp_iltff": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
 	files, _ := filepath.Glob("testdata/*.m4v")
 	h263, _ := filepath.Glob("testdata/*.h263")
 	for _, file := range append(files, h263...) {
@@ -555,7 +556,7 @@ func TestMCClip(t *testing.T) {
 	for i := range pix {
 		pix[i] = uint8(i*37 + i/32*11)
 	}
-	ref := plane{pix, 32, 32, 32, 20, 20}
+	ref := plane{pix, 32, 32, 32, 20, 20, nil, 0}
 	for _, c := range []struct {
 		qpel bool
 		m    mv
@@ -577,6 +578,24 @@ func TestMCClip(t *testing.T) {
 		mc(want[:], 8, &ref, x, y, mv{m.x % unit, m.y % unit}, 8, 8, 0, false)
 		if got != want {
 			t.Errorf("qpel %v mv %v: clipped block differs", c.qpel, c.m)
+		}
+	}
+}
+
+func TestFieldClamp(t *testing.T) {
+	pix := make([]uint8, 8*8)
+	for i := range pix {
+		pix[i] = uint8(i)
+	}
+	frame := plane{pix, 8, 8, 8, 8, 8, nil, 0}
+	for _, c := range []struct {
+		parity bool
+		x, y   int
+		want   int32
+	}{{true, 3, -1, 3}, {true, -2, -3, 0}, {false, 5, 4, 7*8 + 5}, {false, 9, 7, 7*8 + 7}, {true, 2, 1, 3*8 + 2}} {
+		f := frame.field(c.parity)
+		if got := f.fetch(c.x, c.y); got != c.want {
+			t.Errorf("parity %v (%d,%d): %d, want %d", c.parity, c.x, c.y, got, c.want)
 		}
 	}
 }
@@ -720,7 +739,7 @@ func TestConformanceFrames(t *testing.T) {
 		m, _ := filepath.Glob(filepath.Join(dir, pattern))
 		suites["Extra"] = append(suites["Extra"], m...)
 	}
-	baseline := map[string]int{"AdvancedSimpleProfile": 20, "SimpleScalableProfile": 4, "Extra": 7}
+	baseline := map[string]int{"AdvancedSimpleProfile": 30, "SimpleScalableProfile": 4, "Extra": 7}
 	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile", "Extra"} {
 		full, streams := 0, 0
 		for _, f := range suites[suite] {

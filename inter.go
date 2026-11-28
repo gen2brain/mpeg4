@@ -148,10 +148,15 @@ type plane struct {
 	stride        int
 	width, height int
 	clipW, clipH  int
+	frame         []uint8
+	parity        int
 }
 
 func (p *plane) fetch(x, y int) int32 {
 	x = max(0, min(p.width-1, x))
+	if p.frame != nil {
+		return int32(p.frame[max(0, min(2*p.height-1, 2*y+p.parity))*(p.stride/2)+x])
+	}
 	y = max(0, min(p.height-1, y))
 
 	return int32(p.pix[y*p.stride+x])

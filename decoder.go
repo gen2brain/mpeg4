@@ -115,13 +115,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 		}
 		cur := d.bframe
 		cur.width, cur.height, cur.time = v.width, v.height, t
-		var err error
-		if !v.interlaced {
-			err = d.decodeBVOP(p, br, cur, d.past, d.future)
-		} else {
-			err = ErrUnsupported
-		}
-		if err != nil {
+		if err := d.decodeBVOP(p, br, cur, d.past, d.future); err != nil {
 			return pics, err
 		}
 
@@ -138,7 +132,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 		err = d.decodeShortVOP(p, br, cur, d.future)
 	case p.codingType == vopI:
 		err = d.decodeIntraVOP(p, br, cur)
-	case (p.codingType == vopP || p.codingType == vopS && v.sprite == spriteGMC) && d.future != nil && !v.interlaced && v.obmcDisable:
+	case (p.codingType == vopP || p.codingType == vopS && v.sprite == spriteGMC) && d.future != nil && v.obmcDisable:
 		err = d.decodePVOP(p, br, cur, d.future)
 	case p.codingType != vopI && d.future == nil:
 		err = ErrInvalid
@@ -163,7 +157,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 func (f *frame) planes(w, h int) [3]plane {
 	lw, lh, cw, ch := 16*f.mbw, 16*f.mbh, 8*f.mbw, 8*f.mbh
 
-	return [3]plane{{f.y, f.strideY, lw, lh, w, h}, {f.cb, f.strideC, cw, ch, w >> 1, h >> 1}, {f.cr, f.strideC, cw, ch, w >> 1, h >> 1}}
+	return [3]plane{{f.y, f.strideY, lw, lh, w, h, nil, 0}, {f.cb, f.strideC, cw, ch, w >> 1, h >> 1, nil, 0}, {f.cr, f.strideC, cw, ch, w >> 1, h >> 1, nil, 0}}
 }
 
 func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
@@ -241,6 +235,13 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 				c.qp = max(1, min(31, c.qp+dquantDeltas[br.read(2)]))
 			}
 			cbp := cbpy<<2 | mcbpc&3
+			var fieldDCT, fieldPred bool
+			if v.interlaced {
+				fieldDCT = (intra || cbp != 0) && br.bit()
+				if fieldPred = (mbType == mbInter || mbType == mbInterQ) && !mcsel && br.bit(); fieldPred {
+					info.fsel = [2]bool{br.bit(), br.bit()}
+				}
+			}
 			if intra {
 				d.mvs.setMB(mbx, mby, mv{})
 				c.useDCVLC = useIntraDCVLC(thr, c.qp)
@@ -254,7 +255,7 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 						return err
 					}
 					idct(&blk)
-					f.putIntraBlock(i, mbx, mby, false, &blk)
+					f.putIntraBlock(i, mbx, mby, fieldDCT, &blk)
 				}
 				continue
 			}
@@ -266,6 +267,25 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 			if mcsel {
 				n = 0
 				m := gmc.averageMV(mbx, mby, v.quarterSample, p.fcodeFwd)
+				d.mvs.setMB(mbx, mby, m)
+				mvs = [4]mv{m, m, m, m}
+			}
+			if fieldPred {
+				n = 0
+				pred := d.mvs.predict(mbx, mby, 0)
+				for k := range 2 {
+					x, err := readMVComponent(br, p.fcodeFwd, pred.x)
+					if err != nil {
+						return err
+					}
+					y, err := readMVComponent(br, p.fcodeFwd, pred.y/2)
+					if err != nil {
+						return err
+					}
+					info.fmv[k] = mv{x, y}
+				}
+				info.field = true
+				m := mv{div2Round(info.fmv[0].x + info.fmv[1].x), info.fmv[0].y + info.fmv[1].y}
 				d.mvs.setMB(mbx, mby, m)
 				mvs = [4]mv{m, m, m, m}
 			}
@@ -286,9 +306,12 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 				mvs[1], mvs[2], mvs[3] = mvs[0], mvs[0], mvs[0]
 			}
 			info.mvs = mvs
-			if mcsel {
+			switch {
+			case mcsel:
 				gmc.predictMB(&refs, mbx, mby, p.rounding, &predY, &predC)
-			} else {
+			case fieldPred:
+				f.predictField(&refs, mbx, mby, info.fmv, info.fsel, p.rounding, v.quarterSample, &predY, &predC)
+			default:
 				f.predictMB(&refs, mbx, mby, mvs[:n], p.rounding, v.quarterSample, &predY, &predC)
 			}
 			f.putPrediction(mbx, mby, &predY, &predC)
@@ -300,7 +323,7 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 					return err
 				}
 				idct(&blk)
-				f.addBlock(i, mbx, mby, &blk)
+				f.addBlock(i, mbx, mby, fieldDCT, &blk)
 			}
 			if br.overrun() {
 				return ErrInvalid
@@ -500,7 +523,7 @@ func (d *Decoder) decodeShortVOP(p *vop, br *bitReader, f, ref *frame) error {
 					return err
 				}
 				idct(&blk)
-				f.addBlock(i, mbx, mby, &blk)
+				f.addBlock(i, mbx, mby, false, &blk)
 			}
 			if br.overrun() {
 				return ErrInvalid
@@ -556,7 +579,7 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 	var predC, backC [2][64]uint8
 	lastCoded := -1
 	for mby := range f.mbh {
-		var pf, pb mv
+		var pf, pb [2]mv
 		for mbx := range f.mbw {
 			idx := mby*f.mbw + mbx
 			col := &future.info[idx]
@@ -570,7 +593,7 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 				if err != nil {
 					return err
 				}
-				qp, pf, pb = q, mv{}, mv{}
+				qp, pf, pb = q, [2]mv{}, [2]mv{}
 			}
 			lastCoded = idx
 			mbType, cbp, typed := bDirect, 0, false
@@ -588,28 +611,46 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 					qp = max(1, min(31, qp+4*int(br.read(1))-2))
 				}
 			}
+			var fieldDCT, fieldPred bool
+			var selF, selB [2]bool
+			if v.interlaced {
+				fieldDCT = cbp != 0 && br.bit()
+				if fieldPred = mbType != bDirect && br.bit(); fieldPred {
+					if mbType != bBackward {
+						selF = [2]bool{br.bit(), br.bit()}
+					}
+					if mbType != bForward {
+						selB = [2]bool{br.bit(), br.bit()}
+					}
+				}
+			}
 			var err error
-			var mf, mb mv
+			var mf, mb [2]mv
 			if mbType == bForward || mbType == bInterpolated {
-				if mf, err = readMV(br, p.fcodeFwd, pf); err != nil {
+				if mf, err = readBMV(br, p.fcodeFwd, &pf, fieldPred); err != nil {
 					return err
 				}
-				pf = mf
 			}
 			if mbType == bBackward || mbType == bInterpolated {
-				if mb, err = readMV(br, p.fcodeBwd, pb); err != nil {
+				if mb, err = readBMV(br, p.fcodeBwd, &pb, fieldPred); err != nil {
 					return err
 				}
-				pb = mb
+			}
+			predict := func(refs *[3]plane, m [2]mv, sel [2]bool, y *[256]uint8, c *[2][64]uint8) {
+				if fieldPred {
+					f.predictField(refs, mbx, mby, m, sel, 0, v.quarterSample, y, c)
+				} else {
+					f.predictMB(refs, mbx, mby, m[:1], 0, v.quarterSample, y, c)
+				}
 			}
 			switch mbType {
 			case bForward:
-				f.predictMB(&pastRefs, mbx, mby, []mv{mf}, 0, v.quarterSample, &predY, &predC)
+				predict(&pastRefs, mf, selF, &predY, &predC)
 			case bBackward:
-				f.predictMB(&futureRefs, mbx, mby, []mv{mb}, 0, v.quarterSample, &predY, &predC)
+				predict(&futureRefs, mb, selB, &predY, &predC)
 			case bInterpolated:
-				f.predictMB(&pastRefs, mbx, mby, []mv{mf}, 0, v.quarterSample, &predY, &predC)
-				f.predictMB(&futureRefs, mbx, mby, []mv{mb}, 0, v.quarterSample, &backY, &backC)
+				predict(&pastRefs, mf, selF, &predY, &predC)
+				predict(&futureRefs, mb, selB, &backY, &backC)
 			default:
 				var delta mv
 				if typed {
@@ -619,6 +660,16 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 				}
 				if trd <= 0 || trb < 0 || trb > trd {
 					return ErrInvalid
+				}
+				if col.field {
+					var fw, bw [2]mv
+					for k := range 2 {
+						tb, td := fieldTimes(trb, trd, k, col.fsel[k], p.topFieldFirst)
+						fw[k], bw[k] = directMV(col.fmv[k], delta, tb, td)
+					}
+					f.predictField(&pastRefs, mbx, mby, fw, col.fsel, 0, v.quarterSample, &predY, &predC)
+					f.predictField(&futureRefs, mbx, mby, bw, [2]bool{false, true}, 0, v.quarterSample, &backY, &backC)
+					break
 				}
 				var fw, bw [4]mv
 				for k := range 4 {
@@ -645,7 +696,7 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 					return err
 				}
 				idct(&blk)
-				f.addBlock(i, mbx, mby, &blk)
+				f.addBlock(i, mbx, mby, fieldDCT, &blk)
 			}
 			if br.overrun() {
 				return ErrInvalid
@@ -654,4 +705,43 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 	}
 
 	return nil
+}
+
+func readBMV(br *bitReader, fcode int, pmv *[2]mv, field bool) ([2]mv, error) {
+	if !field {
+		m, err := readMV(br, fcode, pmv[0])
+		*pmv = [2]mv{m, m}
+		return *pmv, err
+	}
+	var out [2]mv
+	for k := range 2 {
+		x, err := readMVComponent(br, fcode, pmv[k].x)
+		if err != nil {
+			return out, err
+		}
+		y, err := readMVComponent(br, fcode, pmv[k].y/2)
+		if err != nil {
+			return out, err
+		}
+		out[k] = mv{x, y}
+		pmv[k] = mv{x, 2 * y}
+	}
+
+	return out, nil
+}
+
+func fieldTimes(trb, trd int32, k int, sel, tff bool) (int32, int32) {
+	var delta int32
+	switch {
+	case k == 0 && sel && tff:
+		delta = -1
+	case k == 0 && sel:
+		delta = 1
+	case k == 1 && !sel && tff:
+		delta = 1
+	case k == 1 && !sel:
+		delta = -1
+	}
+
+	return 2*trb + delta, 2*trd + delta
 }

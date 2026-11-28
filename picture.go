@@ -12,7 +12,10 @@ type Picture struct {
 type mbInfo struct {
 	skipped bool
 	four    bool
+	field   bool
 	mvs     [4]mv
+	fmv     [2]mv
+	fsel    [2]bool
 }
 
 type frame struct {
@@ -104,10 +107,13 @@ func (f *frame) putPrediction(mbx, mby int, y *[256]uint8, c *[2][64]uint8) {
 	}
 }
 
-func (f *frame) addBlock(i, mbx, mby int, b *[64]int32) {
+func (f *frame) addBlock(i, mbx, mby int, fieldDCT bool, b *[64]int32) {
 	var dst []uint8
 	var off, stride int
 	switch {
+	case i < 4 && fieldDCT:
+		dst, stride = f.y, 2*f.strideY
+		off = (mby*16+i>>1)*f.strideY + mbx*16 + (i&1)*8
 	case i < 4:
 		dst, stride = f.y, f.strideY
 		off = (mby*16+(i>>1)*8)*f.strideY + mbx*16 + (i&1)*8
@@ -127,5 +133,37 @@ func (f *frame) addBlock(i, mbx, mby int, b *[64]int32) {
 func average(dst, src []uint8) {
 	for i := range dst {
 		dst[i] = uint8((uint16(dst[i]) + uint16(src[i]) + 1) >> 1)
+	}
+}
+
+func (p *plane) field(parity bool) plane {
+	o := 0
+	if parity {
+		o = 1
+	}
+
+	return plane{p.pix[o*p.stride:], 2 * p.stride, p.width, p.height / 2, p.clipW, p.clipH / 2, p.pix, o}
+}
+
+func div2Round(v int32) int32 { return v>>1 | v&1 }
+
+func (f *frame) predictField(refs *[3]plane, mbx, mby int, fmv [2]mv, fsel [2]bool, rnd int, qpel bool, y *[256]uint8, c *[2][64]uint8) {
+	for k := range 2 {
+		m := fmv[k]
+		luma := refs[0].field(fsel[k])
+		if qpel {
+			mcQpel(y[k*16:], 32, &luma, mbx*16, mby*8, m, 8, 8, rnd, false)
+			mcQpel(y[k*16+8:], 32, &luma, mbx*16+8, mby*8, m, 8, 8, rnd, false)
+		} else {
+			mcHalf(y[k*16:], 32, &luma, mbx*16, mby*8, m, 16, 8, rnd, false)
+		}
+		cm := mv{div2Round(m.x), div2Round(m.y)}
+		if qpel {
+			cm = mv{div2Round(m.x / 2), div2Round(m.y >> 1)}
+		}
+		for p := range 2 {
+			cp := refs[1+p].field(fsel[k])
+			mcHalf(c[p][k*8:], 16, &cp, mbx*8, mby*4, cm, 8, 4, rnd, false)
+		}
 	}
 }
