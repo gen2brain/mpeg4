@@ -9,10 +9,19 @@ type Picture struct {
 	StrideY, StrideC int
 }
 
+type mbInfo struct {
+	skipped bool
+	four    bool
+	mvs     [4]mv
+}
+
 type frame struct {
 	mbw, mbh         int
+	width, height    int
+	time             int64
 	y, cb, cr        []uint8
 	strideY, strideC int
+	info             []mbInfo
 }
 
 func newFrame(mbw, mbh int) *frame {
@@ -20,12 +29,13 @@ func newFrame(mbw, mbh int) *frame {
 	f.y = make([]uint8, f.strideY*mbh*16)
 	f.cb = make([]uint8, f.strideC*mbh*8)
 	f.cr = make([]uint8, f.strideC*mbh*8)
+	f.info = make([]mbInfo, mbw*mbh)
 
 	return f
 }
 
-func (f *frame) picture(w, h int) *Picture {
-	return &Picture{Width: w, Height: h, Y: f.y, Cb: f.cb, Cr: f.cr, StrideY: f.strideY, StrideC: f.strideC}
+func (f *frame) picture() *Picture {
+	return &Picture{Width: f.width, Height: f.height, Y: f.y, Cb: f.cb, Cr: f.cr, StrideY: f.strideY, StrideC: f.strideC}
 }
 
 func clampPixel(v int32) uint8 {
@@ -98,5 +108,11 @@ func (f *frame) addBlock(i, mbx, mby int, b *[64]int32) {
 		for c := range row {
 			row[c] = clampPixel(int32(row[c]) + b[r*8+c])
 		}
+	}
+}
+
+func average(dst, src []uint8) {
+	for i := range dst {
+		dst[i] = uint8((uint16(dst[i]) + uint16(src[i]) + 1) >> 1)
 	}
 }

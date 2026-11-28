@@ -6,6 +6,9 @@ type headerState struct {
 	vol     *vol
 	quirks  quirks
 	fourcc  string
+
+	govTime    int64
+	govPending bool
 }
 
 func newHeaderState(fourcc string) *headerState {
@@ -36,7 +39,10 @@ func (s *headerState) unit(u unit) (*vop, *bitReader, error) {
 		s.vol = v
 		s.quirks.fourcc(s.fourcc, v)
 	case u.code == codeGOV:
-		_, err := parseGOV(u.data)
+		g, err := parseGOV(u.data)
+		if err == nil {
+			s.govTime, s.govPending = int64(g.hours*3600+g.minutes*60+g.seconds), true
+		}
 		return nil, nil, err
 	case u.code == codeVOP:
 		if s.vol == nil {

@@ -71,6 +71,7 @@ func TestHeaders(t *testing.T) {
 		"sp_resync":     func(v *vol, q quirks) bool { return !v.partitioned && !v.resyncDisable },
 		"sp_odd":        func(v *vol, q quirks) bool { return v.width == 200 && v.height == 150 },
 		"asp_b":         func(v *vol, q quirks) bool { return !v.lowDelay },
+		"asp_bpkt":      func(v *vol, q quirks) bool { return !v.lowDelay && !v.resyncDisable && v.timeRes == 5 },
 		"asp_qpel":      func(v *vol, q quirks) bool { return v.quarterSample },
 		"asp_mpegquant": func(v *vol, q quirks) bool { return v.quantType },
 		"asp_ilace":     func(v *vol, q quirks) bool { return v.interlaced && v.width == 352 },
@@ -294,11 +295,10 @@ func TestIntraFrame(t *testing.T) {
 				t.Fatalf("%s: %v", name, err)
 			}
 			if p != nil && p.coded {
-				pic, err := d.decodeVOP(p, br)
-				if err != nil {
+				if _, err := d.decodeVOP(p, br, d.vopTime(p), nil); err != nil {
 					t.Fatalf("%s: %v", name, err)
 				}
-				first = pic
+				first = d.future.picture()
 				break
 			}
 		}
@@ -424,7 +424,9 @@ func TestConformanceIntra(t *testing.T) {
 			for _, u := range splitUnits(data) {
 				p, br, e := d.hs.unit(u)
 				if e == nil && p != nil && p.coded {
-					pic, e = d.decodeVOP(p, br)
+					if _, e = d.decodeVOP(p, br, d.vopTime(p), nil); e == nil {
+						pic = d.future.picture()
+					}
 				}
 				if e != nil {
 					err = e
@@ -479,10 +481,9 @@ func FuzzDecode(f *testing.F) {
 	})
 }
 
-func decodeAllMD5(t *testing.T, data []byte) ([]string, error) {
+func decodeAllMD5(t *testing.T, data []byte) (out []string, err error) {
 	d := NewDecoder("")
 	d.idct = idctXvid
-	var out []string
 	if isShortHeader(data) {
 		for _, b := range splitPictures(data) {
 			pics, err := d.Decode(b)
@@ -495,26 +496,37 @@ func decodeAllMD5(t *testing.T, data []byte) ([]string, error) {
 		}
 		return out, nil
 	}
+	defer func() {
+		for _, pic := range d.Flush() {
+			out = append(out, pictureMD5(pic))
+		}
+	}()
 	for _, u := range splitUnits(data) {
 		p, br, err := d.hs.unit(u)
 		if err != nil {
 			return out, err
 		}
-		if p == nil || !p.coded {
+		if p == nil {
 			continue
 		}
-		pic, err := d.decodeVOP(p, br)
+		t := d.vopTime(p)
+		if !p.coded {
+			continue
+		}
+		pics, err := d.decodeVOP(p, br, t, nil)
+		for _, pic := range pics {
+			out = append(out, pictureMD5(pic))
+		}
 		if err != nil {
 			return out, err
 		}
-		out = append(out, pictureMD5(pic))
 	}
 
 	return out, nil
 }
 
 func TestFrames(t *testing.T) {
-	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
+	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "asp_b": true, "asp_bpkt": true, "asp_mpegquant": true, "xvid_packed": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
 	files, _ := filepath.Glob("testdata/*.m4v")
 	h263, _ := filepath.Glob("testdata/*.h263")
 	for _, file := range append(files, h263...) {

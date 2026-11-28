@@ -36,10 +36,10 @@ func mbNumberBits(total int) int {
 	return n
 }
 
-func readPacketHeader(br *bitReader, v *vol, p *vop, total, expected int) (qp, thr int, err error) {
+func readPacketHeader(br *bitReader, v *vol, p *vop, total, first, last int) (qp, thr int, err error) {
 	br.skip(stuffingBits(br))
 	br.skip(resyncLen(p))
-	if mb := int(br.read(mbNumberBits(total))); mb != expected {
+	if mb := int(br.read(mbNumberBits(total))); mb < first || mb > last {
 		return 0, 0, ErrInvalid
 	}
 	if qp = int(br.read(v.quantPrecision)); qp == 0 {
