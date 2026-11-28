@@ -56,3 +56,46 @@ func (f *frame) putIntraBlock(i, mbx, mby int, fieldDCT bool, b *[64]int32) {
 		}
 	}
 }
+
+func (f *frame) predictMB(refs *[3]plane, mbx, mby int, mvs []mv, rnd int, y *[256]uint8, c *[2][64]uint8) {
+	if len(mvs) == 1 {
+		mcHalf(y[:], 16, &refs[0], mbx*16, mby*16, mvs[0], 16, 16, rnd)
+	} else {
+		for i, m := range mvs {
+			mcHalf(y[(i>>1)*128+(i&1)*8:], 16, &refs[0], mbx*16+(i&1)*8, mby*16+(i>>1)*8, m, 8, 8, rnd)
+		}
+	}
+	cm := chromaMV(mvs)
+	mcHalf(c[0][:], 8, &refs[1], mbx*8, mby*8, cm, 8, 8, rnd)
+	mcHalf(c[1][:], 8, &refs[2], mbx*8, mby*8, cm, 8, 8, rnd)
+}
+
+func (f *frame) putPrediction(mbx, mby int, y *[256]uint8, c *[2][64]uint8) {
+	for r := range 16 {
+		copy(f.y[(mby*16+r)*f.strideY+mbx*16:][:16], y[r*16:r*16+16])
+	}
+	for r := range 8 {
+		copy(f.cb[(mby*8+r)*f.strideC+mbx*8:][:8], c[0][r*8:r*8+8])
+		copy(f.cr[(mby*8+r)*f.strideC+mbx*8:][:8], c[1][r*8:r*8+8])
+	}
+}
+
+func (f *frame) addBlock(i, mbx, mby int, b *[64]int32) {
+	var dst []uint8
+	var off, stride int
+	switch {
+	case i < 4:
+		dst, stride = f.y, f.strideY
+		off = (mby*16+(i>>1)*8)*f.strideY + mbx*16 + (i&1)*8
+	case i == 4:
+		dst, stride, off = f.cb, f.strideC, mby*8*f.strideC+mbx*8
+	default:
+		dst, stride, off = f.cr, f.strideC, mby*8*f.strideC+mbx*8
+	}
+	for r := range 8 {
+		row := dst[off+r*stride : off+r*stride+8]
+		for c := range row {
+			row[c] = clampPixel(int32(row[c]) + b[r*8+c])
+		}
+	}
+}

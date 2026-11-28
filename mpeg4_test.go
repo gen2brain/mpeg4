@@ -452,3 +452,84 @@ func FuzzDecode(f *testing.F) {
 		NewDecoder("").Decode(data)
 	})
 }
+
+func decodeAllMD5(t *testing.T, data []byte) ([]string, error) {
+	d := NewDecoder("")
+	d.idct = idctXvid
+	var out []string
+	for _, u := range splitUnits(data) {
+		p, br, err := d.hs.unit(u)
+		if err != nil {
+			return out, err
+		}
+		if p == nil || !p.coded {
+			continue
+		}
+		pic, err := d.decodeVOP(p, br)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, pictureMD5(pic))
+	}
+
+	return out, nil
+}
+
+func TestFrames(t *testing.T) {
+	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true}
+	files, _ := filepath.Glob("testdata/*.m4v")
+	for _, file := range files {
+		name := strings.TrimSuffix(filepath.Base(file), ".m4v")
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := readFrameMD5(t, strings.TrimSuffix(file, ".m4v")+".framemd5")
+		got, err := decodeAllMD5(t, data)
+		match := 0
+		for match < len(got) && match < len(ref) && got[match] == refMD5(ref[match]) {
+			match++
+		}
+		t.Logf("%-14s %d/%d frames bit-exact (stopped: %v)", name, match, len(ref), err)
+		if full[name] && match != len(ref) {
+			t.Errorf("%s: %d/%d frames bit-exact, first mismatch at frame %d (%v)", name, match, len(ref), match, err)
+		}
+	}
+}
+
+func TestConformanceFrames(t *testing.T) {
+	_, suites := conformanceVectors(t)
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not on PATH")
+	}
+	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile"} {
+		full, streams := 0, 0
+		for _, f := range suites[suite] {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command("ffmpeg", "-v", "error", "-threads", "1", "-flags", "+bitexact", "-idct", "xvid", "-i", f, "-fps_mode", "passthrough", "-f", "framemd5", "-").Output()
+			if err != nil {
+				continue
+			}
+			var ref []string
+			for _, l := range strings.Split(string(out), "\n") {
+				if l != "" && !strings.HasPrefix(l, "#") {
+					ref = append(ref, refMD5(l))
+				}
+			}
+			got, derr := decodeAllMD5(t, data)
+			match := 0
+			for match < len(got) && match < len(ref) && got[match] == ref[match] {
+				match++
+			}
+			streams++
+			if match == len(ref) && derr == nil {
+				full++
+			}
+			t.Logf("%s: %-24s %4d/%-4d bit-exact (stopped: %v)", suite, filepath.Base(f), match, len(ref), derr)
+		}
+		t.Logf("%s: %d/%d streams fully bit-exact", suite, full, streams)
+	}
+}

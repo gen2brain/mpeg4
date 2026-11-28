@@ -1,0 +1,234 @@
+package mpeg4
+
+type mv struct{ x, y int32 }
+
+var lutMVD = newLUT(13, mvdCodes[:])
+
+type mvCell struct {
+	v  mv
+	ok bool
+}
+
+type mvGrid struct {
+	w, h  int
+	cells []mvCell
+}
+
+func (g *mvGrid) init(mbw, mbh int) {
+	g.w, g.h = 2*mbw, 2*mbh
+	if cap(g.cells) < g.w*g.h {
+		g.cells = make([]mvCell, g.w*g.h)
+	}
+	g.cells = g.cells[:g.w*g.h]
+	clear(g.cells)
+}
+
+func (g *mvGrid) reset() { clear(g.cells) }
+
+func (g *mvGrid) at(r, c int) (mv, bool) {
+	if r < 0 || c < 0 || r >= g.h || c >= g.w {
+		return mv{}, false
+	}
+	cell := g.cells[r*g.w+c]
+
+	return cell.v, cell.ok
+}
+
+func (g *mvGrid) set(mbx, mby, blk int, v mv) {
+	r, c := 2*mby+blk>>1, 2*mbx+blk&1
+	g.cells[r*g.w+c] = mvCell{v, true}
+}
+
+func (g *mvGrid) setMB(mbx, mby int, v mv) {
+	for blk := range 4 {
+		g.set(mbx, mby, blk, v)
+	}
+}
+
+func median3(a, b, c int32) int32 { return max(min(a, b), min(max(a, b), c)) }
+
+var mvCandidates = [4][3][2]int{
+	{{0, -1}, {-1, 0}, {-1, 2}},
+	{{0, 0}, {-1, 1}, {-1, 2}},
+	{{1, -1}, {0, 0}, {0, 1}},
+	{{1, 0}, {0, 0}, {0, 1}},
+}
+
+func (g *mvGrid) predict(mbx, mby, blk int) mv {
+	var cand [3]mv
+	var ok [3]bool
+	n := 0
+	for i, d := range mvCandidates[blk] {
+		cand[i], ok[i] = g.at(2*mby+d[0], 2*mbx+d[1])
+		if ok[i] {
+			n++
+		}
+	}
+	switch n {
+	case 0:
+		return mv{}
+	case 1:
+		for i := range ok {
+			if ok[i] {
+				return cand[i]
+			}
+		}
+	}
+
+	return mv{median3(cand[0].x, cand[1].x, cand[2].x), median3(cand[0].y, cand[1].y, cand[2].y)}
+}
+
+func readMVComponent(br *bitReader, fcode int, pred int32) (int32, error) {
+	v, ok := lutMVD.read(br)
+	if !ok {
+		return 0, ErrInvalid
+	}
+	data := int32(v - 32)
+	f := int32(1) << (fcode - 1)
+	delta := data
+	if f > 1 && data != 0 {
+		res := int32(br.read(fcode - 1))
+		mag := (abs32(data)-1)*f + res + 1
+		if data < 0 {
+			mag = -mag
+		}
+		delta = mag
+	}
+	r := pred + delta
+	low, high := -32*f, 32*f-1
+	if r < low {
+		r += 64 * f
+	}
+	if r > high {
+		r -= 64 * f
+	}
+
+	return r, nil
+}
+
+func readMV(br *bitReader, fcode int, pred mv) (mv, error) {
+	x, err := readMVComponent(br, fcode, pred.x)
+	if err != nil {
+		return mv{}, err
+	}
+	y, err := readMVComponent(br, fcode, pred.y)
+
+	return mv{x, y}, err
+}
+
+var chromaRound = [4][]int32{
+	{0, 1, 1, 1},
+	{0, 0, 1, 1, 1, 1, 1, 2},
+	{0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2},
+	{0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2},
+}
+
+func chromaComponent(sum int32, k int) int32 {
+	d := int32(4 * k)
+	q, r := sum/d, sum%d
+	if r < 0 {
+		q, r = q-1, r+d
+	}
+
+	return 2*q + chromaRound[k-1][r]
+}
+
+func chromaMV(mvs []mv) mv {
+	var sx, sy int32
+	for _, m := range mvs {
+		sx += m.x
+		sy += m.y
+	}
+
+	return mv{chromaComponent(sx, len(mvs)), chromaComponent(sy, len(mvs))}
+}
+
+type plane struct {
+	pix           []uint8
+	stride        int
+	width, height int
+}
+
+func (p *plane) fetch(x, y int) int32 {
+	x = max(0, min(p.width-1, x))
+	y = max(0, min(p.height-1, y))
+
+	return int32(p.pix[y*p.stride+x])
+}
+
+func mcHalf(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd int) {
+	ix, iy := x0+int(m.x>>1), y0+int(m.y>>1)
+	hx, hy := m.x&1 != 0, m.y&1 != 0
+	r := int32(rnd)
+	inside := ix >= 0 && iy >= 0 && ix+w+1 <= ref.width && iy+h+1 <= ref.height
+	for j := range h {
+		row := dst[j*dstride : j*dstride+w]
+		for i := range row {
+			var a, b, c, d int32
+			if inside {
+				o := (iy+j)*ref.stride + ix + i
+				a = int32(ref.pix[o])
+				if hx {
+					b = int32(ref.pix[o+1])
+				}
+				if hy {
+					c = int32(ref.pix[o+ref.stride])
+				}
+				if hx && hy {
+					d = int32(ref.pix[o+ref.stride+1])
+				}
+			} else {
+				a = ref.fetch(ix+i, iy+j)
+				if hx {
+					b = ref.fetch(ix+i+1, iy+j)
+				}
+				if hy {
+					c = ref.fetch(ix+i, iy+j+1)
+				}
+				if hx && hy {
+					d = ref.fetch(ix+i+1, iy+j+1)
+				}
+			}
+			switch {
+			case hx && hy:
+				row[i] = uint8((a + b + c + d + 2 - r) >> 2)
+			case hx:
+				row[i] = uint8((a + b + 1 - r) >> 1)
+			case hy:
+				row[i] = uint8((a + c + 1 - r) >> 1)
+			default:
+				row[i] = uint8(a)
+			}
+		}
+	}
+}
+
+func decodeInterBlock(br *bitReader, qp int32, altScan, quantMPEG bool, matrix *[64]uint8, out *[64]int32) error {
+	var qf [64]int32
+	inv := &inverseScans[scanZZ]
+	if altScan {
+		inv = &inverseScans[scanV]
+	}
+	pos := 0
+	for {
+		last, run, level, err := readACEvent(br, 1)
+		if err != nil {
+			return err
+		}
+		if pos += run; pos >= 64 {
+			return ErrInvalid
+		}
+		qf[inv[pos]] = max(-2048, min(2047, int32(level)))
+		pos++
+		if last {
+			break
+		}
+	}
+	if quantMPEG {
+		dequantMPEG(&qf, out, matrix, qp, false, 0, true)
+	} else {
+		dequantH263(&qf, out, qp, false)
+	}
+
+	return nil
+}

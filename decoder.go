@@ -4,7 +4,10 @@ package mpeg4
 type Decoder struct {
 	hs    *headerState
 	grids [3]predGrid
+	mvs   mvGrid
 	cur   *frame
+	ref   *frame
+	spare *frame
 	idct  func(*[64]int32)
 }
 
@@ -47,18 +50,158 @@ func (d *Decoder) selectIDCT() func(*[64]int32) {
 
 func (d *Decoder) decodeVOP(p *vop, br *bitReader) (*Picture, error) {
 	v := d.hs.vol
-	if p.codingType != vopI {
-		return nil, ErrUnsupported
-	}
 	mbw, mbh := (v.width+15)/16, (v.height+15)/16
-	if d.cur == nil || d.cur.mbw != mbw || d.cur.mbh != mbh {
-		d.cur = newFrame(mbw, mbh)
+	if d.ref != nil && (d.ref.mbw != mbw || d.ref.mbh != mbh) {
+		d.ref, d.spare = nil, nil
 	}
-	if err := d.decodeIntraVOP(p, br, d.cur); err != nil {
+	if d.spare == nil || d.spare.mbw != mbw || d.spare.mbh != mbh {
+		d.spare = newFrame(mbw, mbh)
+	}
+	cur := d.spare
+	var err error
+	switch {
+	case p.codingType == vopI:
+		err = d.decodeIntraVOP(p, br, cur)
+	case p.codingType == vopP && d.ref != nil && !v.interlaced && !v.quarterSample && v.obmcDisable:
+		err = d.decodePVOP(p, br, cur, d.ref)
+	case p.codingType == vopP && d.ref == nil:
+		err = ErrInvalid
+	default:
+		err = ErrUnsupported
+	}
+	if err != nil {
 		return nil, err
 	}
+	d.spare, d.ref, d.cur = d.ref, cur, cur
 
-	return d.cur.picture(v.width, v.height), nil
+	return cur.picture(v.width, v.height), nil
+}
+
+func (f *frame) planes(w, h int) [3]plane {
+	cw, ch := (w+1)>>1, (h+1)>>1
+
+	return [3]plane{{f.y, f.strideY, w, h}, {f.cb, f.strideC, cw, ch}, {f.cr, f.strideC, cw, ch}}
+}
+
+func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
+	v := d.hs.vol
+	d.grids[0].init(2*f.mbw, 2*f.mbh)
+	d.grids[1].init(f.mbw, f.mbh)
+	d.grids[2].init(f.mbw, f.mbh)
+	d.mvs.init(f.mbw, f.mbh)
+	idct := d.selectIDCT()
+	intraM, interM := defaultIntraMatrix, defaultInterMatrix
+	if v.loadIntra {
+		intraM = rasterMatrix(&v.intraMat)
+	}
+	if v.loadInter {
+		interM = rasterMatrix(&v.interMat)
+	}
+	c := intraCtx{qp: p.quant, altScan: p.altScan, quantMPEG: v.quantType, matrix: &intraM, mismatch: true}
+	refs := ref.planes(v.width, v.height)
+	thr := p.intraDCThr
+	var blk [64]int32
+	var predY [256]uint8
+	var predC [2][64]uint8
+	for mby := range f.mbh {
+		for mbx := range f.mbw {
+			if idx := mby*f.mbw + mbx; idx > 0 && !v.resyncDisable && packetFollows(br, p) {
+				qp, t, err := readPacketHeader(br, v, p, f.mbw*f.mbh, idx)
+				if err != nil {
+					return err
+				}
+				c.qp, thr = qp, t
+				for i := range d.grids {
+					d.grids[i].reset()
+				}
+				d.mvs.reset()
+			}
+			if br.bit() {
+				d.mvs.setMB(mbx, mby, mv{})
+				f.predictMB(&refs, mbx, mby, []mv{{}}, p.rounding, &predY, &predC)
+				f.putPrediction(mbx, mby, &predY, &predC)
+				continue
+			}
+			var mcbpc int
+			for {
+				m, ok := lutMCBPCP.read(br)
+				if !ok {
+					return ErrInvalid
+				}
+				if m>>2 != mbStuffing {
+					mcbpc = m
+					break
+				}
+			}
+			mbType := mcbpc >> 2
+			intra := mbType == mbIntra || mbType == mbIntraQ
+			if intra {
+				c.acPred = br.bit()
+			}
+			cbpy, ok := lutCBPY.read(br)
+			if !ok {
+				return ErrInvalid
+			}
+			if !intra {
+				cbpy = 15 - cbpy
+			}
+			if mbType == mbIntraQ || mbType == mbInterQ {
+				c.qp = max(1, min(31, c.qp+dquantDeltas[br.read(2)]))
+			}
+			cbp := cbpy<<2 | mcbpc&3
+			if intra {
+				d.mvs.setMB(mbx, mby, mv{})
+				c.useDCVLC = useIntraDCVLC(thr, c.qp)
+				for i := range 6 {
+					x, y := blockPosition(mbx, mby, i)
+					g := &d.grids[0]
+					if i >= 4 {
+						g = &d.grids[i-3]
+					}
+					if err := decodeIntraBlock(br, g, x, y, i < 4, cbp>>(5-i)&1 != 0, &c, &blk); err != nil {
+						return err
+					}
+					idct(&blk)
+					f.putIntraBlock(i, mbx, mby, false, &blk)
+				}
+				continue
+			}
+			var mvs [4]mv
+			n := 1
+			if mbType == mbInter4V {
+				n = 4
+			}
+			for i := range n {
+				m, err := readMV(br, p.fcodeFwd, d.mvs.predict(mbx, mby, i))
+				if err != nil {
+					return err
+				}
+				mvs[i] = m
+				if n == 1 {
+					d.mvs.setMB(mbx, mby, m)
+				} else {
+					d.mvs.set(mbx, mby, i, m)
+				}
+			}
+			f.predictMB(&refs, mbx, mby, mvs[:n], p.rounding, &predY, &predC)
+			f.putPrediction(mbx, mby, &predY, &predC)
+			for i := range 6 {
+				if cbp>>(5-i)&1 == 0 {
+					continue
+				}
+				if err := decodeInterBlock(br, int32(c.qp), p.altScan, v.quantType, &interM, &blk); err != nil {
+					return err
+				}
+				idct(&blk)
+				f.addBlock(i, mbx, mby, &blk)
+			}
+			if br.overrun() {
+				return ErrInvalid
+			}
+		}
+	}
+
+	return nil
 }
 
 func (d *Decoder) decodeIntraVOP(p *vop, br *bitReader, f *frame) error {
