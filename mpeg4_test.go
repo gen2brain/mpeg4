@@ -2,9 +2,14 @@ package mpeg4
 
 import (
 	"bufio"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
+	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -223,5 +228,227 @@ func FuzzHeaders(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		walkHeaders(data, "XVID")
 		walkHeaders(data, "")
+	})
+}
+
+func pictureMD5(p *Picture) string {
+	h := md5.New()
+	for y := range p.Height {
+		h.Write(p.Y[y*p.StrideY : y*p.StrideY+p.Width])
+	}
+	cw, ch := (p.Width+1)/2, (p.Height+1)/2
+	for _, plane := range [][]uint8{p.Cb, p.Cr} {
+		for y := range ch {
+			h.Write(plane[y*p.StrideC : y*p.StrideC+cw])
+		}
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func refMD5(line string) string {
+	f := strings.Split(line, ",")
+
+	return strings.TrimSpace(f[len(f)-1])
+}
+
+func TestIntraFrame(t *testing.T) {
+	files, _ := filepath.Glob("testdata/*.m4v")
+	for _, file := range files {
+		name := strings.TrimSuffix(filepath.Base(file), ".m4v")
+		if name == "sp_dp" {
+			continue
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := readFrameMD5(t, strings.TrimSuffix(file, ".m4v")+".framemd5")
+		d := NewDecoder("")
+		d.idct = idctXvid
+		var first *Picture
+		for _, u := range splitUnits(data) {
+			p, br, err := d.hs.unit(u)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if p != nil && p.coded {
+				pic, err := d.decodeVOP(p, br)
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				first = pic
+				break
+			}
+		}
+		if got, want := pictureMD5(first), refMD5(ref[0]); got != want {
+			t.Errorf("%s: first frame md5 %s, want %s", name, got, want)
+		}
+	}
+}
+
+func referenceIDCT(in *[64]float64) (out [64]float64) {
+	for y := range 8 {
+		for x := range 8 {
+			var s float64
+			for v := range 8 {
+				for u := range 8 {
+					cu, cv := 1.0, 1.0
+					if u == 0 {
+						cu = math.Sqrt2 / 2
+					}
+					if v == 0 {
+						cv = math.Sqrt2 / 2
+					}
+					s += cu * cv * in[v*8+u] * math.Cos(float64(2*x+1)*float64(u)*math.Pi/16) * math.Cos(float64(2*y+1)*float64(v)*math.Pi/16)
+				}
+			}
+			out[y*8+x] = s / 4
+		}
+	}
+
+	return out
+}
+
+func forwardDCT(in *[64]float64) (out [64]float64) {
+	for v := range 8 {
+		for u := range 8 {
+			cu, cv := 1.0, 1.0
+			if u == 0 {
+				cu = math.Sqrt2 / 2
+			}
+			if v == 0 {
+				cv = math.Sqrt2 / 2
+			}
+			var s float64
+			for y := range 8 {
+				for x := range 8 {
+					s += in[y*8+x] * math.Cos(float64(2*x+1)*float64(u)*math.Pi/16) * math.Cos(float64(2*y+1)*float64(v)*math.Pi/16)
+				}
+			}
+			out[v*8+u] = cu * cv * s / 4
+		}
+	}
+
+	return out
+}
+
+func TestIDCTAccuracy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("IEEE 1180 needs 10000 blocks per range")
+	}
+	rng := rand.New(rand.NewPCG(1180, 1))
+	for _, r := range []struct{ l, h int }{{256, 255}, {5, 5}, {300, 300}} {
+		for _, sign := range []float64{1, -1} {
+			var errSum, sqSum [64]float64
+			peak := 0.0
+			const n = 10000
+			for range n {
+				var px [64]float64
+				for i := range px {
+					px[i] = sign * float64(rng.IntN(r.l+r.h+1)-r.l)
+				}
+				coef := forwardDCT(&px)
+				var in [64]float64
+				var blk [64]int32
+				for i, c := range coef {
+					v := max(-2048, min(2047, math.Round(c)))
+					in[i] = v
+					blk[i] = int32(v)
+				}
+				ref := referenceIDCT(&in)
+				idctIslow(&blk)
+				for i := range ref {
+					want := max(-256, min(255, math.Round(ref[i])))
+					got := max(-256, min(255, float64(blk[i])))
+					e := got - want
+					errSum[i] += e
+					sqSum[i] += e * e
+					peak = max(peak, math.Abs(e))
+				}
+			}
+			var mse, me, pmse, pme float64
+			for i := range errSum {
+				pmse = max(pmse, sqSum[i]/float64(n))
+				pme = max(pme, math.Abs(errSum[i]/float64(n)))
+				mse += sqSum[i] / n / 64
+				me += errSum[i] / n / 64
+			}
+			if peak > 1 || pmse > 0.06 || mse > 0.02 || pme > 0.015 || math.Abs(me) > 0.0015 {
+				t.Errorf("L=%d H=%d sign %v: peak %v pmse %.4f mse %.4f pme %.4f me %.5f", r.l, r.h, sign, peak, pmse, mse, pme, me)
+			}
+		}
+	}
+}
+
+func TestConformanceIntra(t *testing.T) {
+	_, suites := conformanceVectors(t)
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not on PATH")
+	}
+	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile"} {
+		match, refused, total := 0, 0, 0
+		for _, f := range suites[suite] {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := NewDecoder("")
+			d.idct = idctXvid
+			var pic *Picture
+			for _, u := range splitUnits(data) {
+				p, br, e := d.hs.unit(u)
+				if e == nil && p != nil && p.coded {
+					pic, e = d.decodeVOP(p, br)
+				}
+				if e != nil {
+					err = e
+					break
+				}
+				if pic != nil {
+					break
+				}
+			}
+			if errors.Is(err, ErrUnsupported) {
+				refused++
+				continue
+			}
+			total++
+			if err != nil || pic == nil {
+				t.Errorf("%s: %s: %v", suite, filepath.Base(f), err)
+				continue
+			}
+			out, err := exec.Command("ffmpeg", "-v", "error", "-threads", "1", "-flags", "+bitexact", "-idct", "xvid", "-i", f, "-frames:v", "1", "-f", "framemd5", "-").Output()
+			if err != nil {
+				t.Fatalf("%s: ffmpeg: %v", filepath.Base(f), err)
+			}
+			var want string
+			for _, l := range strings.Split(string(out), "\n") {
+				if l != "" && !strings.HasPrefix(l, "#") {
+					want = refMD5(l)
+				}
+			}
+			if pictureMD5(pic) == want {
+				match++
+			} else {
+				t.Logf("%s: %s: first frame differs", suite, filepath.Base(f))
+			}
+		}
+		t.Logf("%s: first frame bit-exact %d/%d, refused %d", suite, match, total, refused)
+	}
+}
+
+func FuzzDecode(f *testing.F) {
+	files, _ := filepath.Glob("testdata/*.m4v")
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(data[:min(len(data), 4096)])
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		NewDecoder("XVID").Decode(data)
+		NewDecoder("").Decode(data)
 	})
 }
