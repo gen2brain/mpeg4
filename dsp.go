@@ -1,6 +1,9 @@
 package mpeg4
 
-var islowKernel = islowGo
+var (
+	islowKernel = islowGo
+	xvidKernel  = xvidGo
+)
 
 type dspSet struct {
 	name string
@@ -18,4 +21,5 @@ func init() {
 
 func dspGo() {
 	islowKernel = islowGo
+	xvidKernel = xvidGo
 }

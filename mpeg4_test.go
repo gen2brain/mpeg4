@@ -1165,7 +1165,7 @@ func idctBlocks(rng *rand.Rand, n int) [][64]int32 {
 	var out [][64]int32
 	for k := range n {
 		var b [64]int32
-		switch k % 6 {
+		switch k % 7 {
 		case 0:
 			for i := range b {
 				b[i] = 2047
@@ -1179,6 +1179,13 @@ func idctBlocks(rng *rand.Rand, n int) [][64]int32 {
 		case 2:
 			for range 1 + rng.IntN(6) {
 				b[rng.IntN(64)] = int32(rng.IntN(4096) - 2048)
+			}
+		case 3:
+			for r := range 8 {
+				b[r*8] = int32(rng.IntN(65) - 32)
+				if rng.IntN(2) == 0 {
+					b[r*8+1+rng.IntN(7)] = int32(rng.IntN(65) - 32)
+				}
 			}
 		default:
 			for i := range b {
@@ -1200,6 +1207,12 @@ func TestIDCTKernels(t *testing.T) {
 			islowGo(&want)
 			if got != want {
 				t.Fatalf("islow differs for %v:\n%v\n%v", b, got, want)
+			}
+			got, want = b, b
+			xvidKernel(&got)
+			xvidGo(&want)
+			if got != want {
+				t.Fatalf("xvid differs for %v:\n%v\n%v", b, got, want)
 			}
 		}
 	})

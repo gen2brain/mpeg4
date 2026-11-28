@@ -137,7 +137,9 @@ func makeXvidBasis() (b [4][8][8]int32) {
 
 func scaled(c, v int32) int32 { return c * v >> 16 }
 
-func idctXvid(b *[64]int32) {
+func idctXvid(b *[64]int32) { xvidKernel(b) }
+
+func xvidGo(b *[64]int32) {
 	var g [64]int32
 	for v := range 8 {
 		var x [8]int32

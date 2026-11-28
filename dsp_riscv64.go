@@ -5,6 +5,9 @@ package mpeg4
 //go:noescape
 func idctIslowRVV(b *[64]int32)
 
+//go:noescape
+func idctXvidRVV(b *[64]int32)
+
 func dspInit() {
-	dspSets = append(dspSets, dspSet{"rvv", func() { islowKernel = idctIslowRVV }})
+	dspSets = append(dspSets, dspSet{"rvv", func() { islowKernel, xvidKernel = idctIslowRVV, idctXvidRVV }})
 }
