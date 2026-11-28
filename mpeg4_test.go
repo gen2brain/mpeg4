@@ -70,6 +70,13 @@ func TestHeaders(t *testing.T) {
 		"sp_qcif":       func(v *vol, q quirks) bool { return !v.quantType && !v.interlaced && q.lavcBuild > 0 && !q.xvidIDCT() },
 		"sp_4mv":        func(v *vol, q quirks) bool { return v.width == 176 && v.height == 144 },
 		"sp_dp":         func(v *vol, q quirks) bool { return v.partitioned && !v.resyncDisable },
+		"iso_rvlc":      func(v *vol, q quirks) bool { return v.partitioned && v.rvlc && !v.hasControl },
+		"iso_dcthr":     func(v *vol, q quirks) bool { return !v.partitioned },
+		"iso_dcthr_p2":  func(v *vol, q quirks) bool { return !v.partitioned },
+		"iso_dcthr_cp":  func(v *vol, q quirks) bool { return !v.partitioned },
+		"iso_dcthr_dp":  func(v *vol, q quirks) bool { return v.partitioned && v.rvlc },
+		"iso_dcthr_dp1": func(v *vol, q quirks) bool { return v.partitioned && v.rvlc },
+		"iso_dcthr_dpp": func(v *vol, q quirks) bool { return v.partitioned && v.rvlc },
 		"sp_resync":     func(v *vol, q quirks) bool { return !v.partitioned && !v.resyncDisable },
 		"sp_odd":        func(v *vol, q quirks) bool { return v.width == 200 && v.height == 150 },
 		"asp_b":         func(v *vol, q quirks) bool { return !v.lowDelay },
@@ -281,9 +288,6 @@ func TestIntraFrame(t *testing.T) {
 	files, _ := filepath.Glob("testdata/*.m4v")
 	for _, file := range files {
 		name := strings.TrimSuffix(filepath.Base(file), ".m4v")
-		if name == "sp_dp" {
-			continue
-		}
 		data, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
@@ -529,7 +533,7 @@ func decodeAllMD5(t *testing.T, data []byte) (out []string, err error) {
 }
 
 func TestFrames(t *testing.T) {
-	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_odd": true, "asp_b": true, "asp_bpkt": true, "asp_mpegquant": true, "asp_qpel": true, "xvid_packed": true, "xvid_qpel": true, "xvid_gmc": true, "asp_ilace": true, "asp_iltff": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
+	full := map[string]bool{"sp_qcif": true, "sp_4mv": true, "sp_resync": true, "sp_dp": true, "iso_rvlc": true, "iso_dcthr": true, "iso_dcthr_p2": true, "iso_dcthr_cp": true, "iso_dcthr_dp": true, "iso_dcthr_dp1": true, "iso_dcthr_dpp": true, "sp_odd": true, "asp_b": true, "asp_bpkt": true, "asp_mpegquant": true, "asp_qpel": true, "xvid_packed": true, "xvid_qpel": true, "xvid_gmc": true, "asp_ilace": true, "asp_iltff": true, "xvid_odd": true, "sh_qcif": true, "sh_gob": true, "sh_4cif": true, "sh_sqcif": true}
 	files, _ := filepath.Glob("testdata/*.m4v")
 	h263, _ := filepath.Glob("testdata/*.h263")
 	for _, file := range append(files, h263...) {
@@ -730,6 +734,89 @@ func vmdecPSNR(t *testing.T, dir, file string, data []byte) (float64, error) {
 	return 10 * math.Log10(255*255*float64(len(got))/se), nil
 }
 
+func TestReferenceDecoder(t *testing.T) {
+	dir := os.Getenv("CONFORMANCE_DIR")
+	vmdec := filepath.Join(dir, "fluster", "contrib", "MPEG-4_video_refSoft", "b", "vm_dec")
+	if _, err := os.Stat(vmdec); dir == "" || err != nil {
+		t.Skip("vm_dec not available")
+	}
+	files, _ := filepath.Glob("testdata/iso_dcthr*.m4v")
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := filepath.Join(t.TempDir(), "vm")
+		if err := exec.Command(vmdec, f, base, "176", "144").Run(); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := os.ReadFile(base + ".yuv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := NewDecoder("")
+		var got [][]byte
+		type shown struct {
+			time int64
+			b    bool
+		}
+		var order []shown
+		add := func(pics []*Picture) {
+			for _, p := range pics {
+				var buf []byte
+				for y := range p.Height {
+					buf = append(buf, p.Y[y*p.StrideY:y*p.StrideY+p.Width]...)
+				}
+				for _, pl := range [][]uint8{p.Cb, p.Cr} {
+					for y := range p.Height / 2 {
+						buf = append(buf, pl[y*p.StrideC:y*p.StrideC+p.Width/2]...)
+					}
+				}
+				got = append(got, buf)
+			}
+		}
+		for _, u := range splitUnits(data) {
+			p, br, err := d.hs.unit(u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p == nil {
+				continue
+			}
+			tm := d.vopTime(p)
+			if !p.coded {
+				continue
+			}
+			order = append(order, shown{tm, p.codingType == vopB})
+			pics, err := d.decodeVOP(p, br, tm, nil)
+			if err != nil {
+				t.Fatalf("%s: %v", f, err)
+			}
+			add(pics)
+		}
+		add(d.Flush())
+		sort.Slice(order, func(i, j int) bool { return order[i].time < order[j].time })
+		fs := 176 * 144 * 3 / 2
+		if len(got) != len(order) || len(ref) != len(got)*fs {
+			t.Fatalf("%s: %d pictures, %d VOPs, vm_dec %d bytes", f, len(got), len(order), len(ref))
+		}
+		for i, g := range got {
+			var se float64
+			for k, v := range g {
+				e := float64(v) - float64(ref[i*fs+k])
+				se += e * e
+			}
+			db := 99.0
+			if se > 0 {
+				db = 10 * math.Log10(255*255*float64(fs)/se)
+			}
+			if !order[i].b && db < 65 {
+				t.Errorf("%s: frame %d %.1f dB vs vm_dec", f, i, db)
+			}
+		}
+	}
+}
+
 func TestConformanceFrames(t *testing.T) {
 	dir, suites := conformanceVectors(t)
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
@@ -739,7 +826,7 @@ func TestConformanceFrames(t *testing.T) {
 		m, _ := filepath.Glob(filepath.Join(dir, pattern))
 		suites["Extra"] = append(suites["Extra"], m...)
 	}
-	baseline := map[string]int{"AdvancedSimpleProfile": 30, "SimpleScalableProfile": 4, "Extra": 7}
+	baseline := map[string]int{"SimpleProfile": 2, "AdvancedSimpleProfile": 30, "SimpleScalableProfile": 7, "Extra": 7}
 	for _, suite := range []string{"SimpleProfile", "AdvancedSimpleProfile", "SimpleScalableProfile", "Extra"} {
 		full, streams := 0, 0
 		for _, f := range suites[suite] {

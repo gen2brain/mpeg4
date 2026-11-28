@@ -131,6 +131,7 @@ func (g *predGrid) at(x, y int) *neighbor {
 func (g *predGrid) reset() { clear(g.cells) }
 
 type intraCtx struct {
+	mode      int
 	qp        int
 	acPred    bool
 	altScan   bool
@@ -148,33 +149,47 @@ func blockPosition(mbx, mby, i int) (x, y int) {
 	return mbx, mby
 }
 
-func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c *intraCtx, out *[64]int32) error {
+func readIntraDC(br *bitReader, luma bool) (int32, error) {
+	l := &lutDCLuma
+	if !luma {
+		l = &lutDCChroma
+	}
+	size, ok := l.read(br)
+	if !ok {
+		return 0, ErrInvalid
+	}
+	if size == 0 {
+		return 0, nil
+	}
+	v := int32(br.read(size))
+	if v>>(size-1) == 0 {
+		v -= 1<<size - 1
+	}
+	if size > 8 && !br.marker() {
+		return 0, ErrInvalid
+	}
+
+	return v, nil
+}
+
+func decodeIntraBlock(br *bitReader, g *predGrid, x, y int, luma, coded bool, c *intraCtx, given *int32, out *[64]int32) error {
 	var qfs [64]int32
 	pos := 0
 	if c.useDCVLC {
-		l := &lutDCLuma
-		if !luma {
-			l = &lutDCChroma
-		}
-		size, ok := l.read(br)
-		if !ok {
-			return ErrInvalid
-		}
-		if size > 0 {
-			v := int32(br.read(size))
-			if v>>(size-1) == 0 {
-				v -= 1<<size - 1
+		if given != nil {
+			qfs[0] = *given
+		} else {
+			v, err := readIntraDC(br, luma)
+			if err != nil {
+				return err
 			}
 			qfs[0] = v
-			if size > 8 && !br.marker() {
-				return ErrInvalid
-			}
 		}
 		pos = 1
 	}
 	if coded {
 		for {
-			last, run, level, err := readACEvent(br, 0)
+			last, run, level, err := readCoefEvent(br, c.mode, 0)
 			if err != nil {
 				return err
 			}

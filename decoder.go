@@ -9,6 +9,7 @@ type Decoder struct {
 	future   *frame
 	bframe   *frame
 	spare    *frame
+	dp       []dpMB
 	pending  bool
 	timeBase int64
 	lastBase int64
@@ -128,6 +129,8 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 	cur.width, cur.height, cur.time = v.width, v.height, t
 	var err error
 	switch {
+	case v.partitioned && (p.codingType == vopI || d.future != nil && (p.codingType == vopP || p.codingType == vopS && v.sprite == spriteGMC)):
+		err = d.decodePartitioned(p, br, cur, d.future)
 	case v.shortHeader && (p.codingType == vopI || d.future != nil):
 		err = d.decodeShortVOP(p, br, cur, d.future)
 	case p.codingType == vopI:
@@ -143,7 +146,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 		return pics, err
 	}
 	d.spare, d.past, d.future = d.past, d.future, cur
-	if v.lowDelay {
+	if v.shortHeader {
 		return append(pics, cur.picture()), nil
 	}
 	if d.pending && d.past != nil {
@@ -184,9 +187,11 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 	var blk [64]int32
 	var predY [256]uint8
 	var predC [2][64]uint8
+	first := true
 	for mby := range f.mbh {
 		for mbx := range f.mbw {
 			if idx := mby*f.mbw + mbx; idx > 0 && !v.resyncDisable && packetFollows(br, p) {
+				first = true
 				qp, t, err := readPacketHeader(br, v, p, f.mbw*f.mbh, idx, idx)
 				if err != nil {
 					return err
@@ -201,6 +206,8 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 			if err != nil {
 				return err
 			}
+			dcQP, firstMB := c.qp, first
+			first = false
 			info := &f.info[mby*f.mbw+mbx]
 			*info = mbInfo{}
 			if skipped && gmc != nil {
@@ -234,6 +241,9 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 			if mbType == mbIntraQ || mbType == mbInterQ {
 				c.qp = max(1, min(31, c.qp+dquantDeltas[br.read(2)]))
 			}
+			if firstMB {
+				dcQP = c.qp
+			}
 			cbp := cbpy<<2 | mcbpc&3
 			var fieldDCT, fieldPred bool
 			if v.interlaced {
@@ -244,14 +254,14 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 			}
 			if intra {
 				d.mvs.setMB(mbx, mby, mv{})
-				c.useDCVLC = useIntraDCVLC(thr, c.qp)
+				c.useDCVLC = useIntraDCVLC(thr, dcQP)
 				for i := range 6 {
 					x, y := blockPosition(mbx, mby, i)
 					g := &d.grids[0]
 					if i >= 4 {
 						g = &d.grids[i-3]
 					}
-					if err := decodeIntraBlock(br, g, x, y, i < 4, cbp>>(5-i)&1 != 0, &c, &blk); err != nil {
+					if err := decodeIntraBlock(br, g, x, y, i < 4, cbp>>(5-i)&1 != 0, &c, nil, &blk); err != nil {
 						return err
 					}
 					idct(&blk)
@@ -319,7 +329,7 @@ func (d *Decoder) decodePVOP(p *vop, br *bitReader, f, ref *frame) error {
 				if cbp>>(5-i)&1 == 0 {
 					continue
 				}
-				if err := decodeInterBlock(br, int32(c.qp), p.altScan, false, v.quantType, &interM, &blk); err != nil {
+				if err := decodeInterBlock(br, int32(c.qp), p.altScan, coefMPEG4, v.quantType, &interM, &blk); err != nil {
 					return err
 				}
 				idct(&blk)
@@ -348,9 +358,11 @@ func (d *Decoder) decodeIntraVOP(p *vop, br *bitReader, f *frame) error {
 	c := intraCtx{qp: p.quant, altScan: p.altScan, quantMPEG: v.quantType, matrix: &matrix, mismatch: true}
 	var blk [64]int32
 	thr := p.intraDCThr
+	first := true
 	for mby := range f.mbh {
 		for mbx := range f.mbw {
 			if idx := mby*f.mbw + mbx; idx > 0 && !v.resyncDisable && packetFollows(br, p) {
+				first = true
 				qp, t, err := readPacketHeader(br, v, p, f.mbw*f.mbh, idx, idx)
 				if err != nil {
 					return err
@@ -369,11 +381,15 @@ func (d *Decoder) decodeIntraVOP(p *vop, br *bitReader, f *frame) error {
 			if !ok {
 				return ErrInvalid
 			}
+			dcQP := c.qp
 			if mcbpc>>2 == mbIntraQ {
 				c.qp = max(1, min(31, c.qp+dquantDeltas[br.read(2)]))
 			}
+			if first {
+				dcQP, first = c.qp, false
+			}
 			fieldDCT := v.interlaced && br.bit()
-			c.useDCVLC = useIntraDCVLC(thr, c.qp)
+			c.useDCVLC = useIntraDCVLC(thr, dcQP)
 			cbp := cbpy<<2 | mcbpc&3
 			for i := range 6 {
 				x, y := blockPosition(mbx, mby, i)
@@ -381,7 +397,7 @@ func (d *Decoder) decodeIntraVOP(p *vop, br *bitReader, f *frame) error {
 				if i >= 4 {
 					g = &d.grids[i-3]
 				}
-				if err := decodeIntraBlock(br, g, x, y, i < 4, cbp>>(5-i)&1 != 0, &c, &blk); err != nil {
+				if err := decodeIntraBlock(br, g, x, y, i < 4, cbp>>(5-i)&1 != 0, &c, nil, &blk); err != nil {
 					return err
 				}
 				idct(&blk)
@@ -519,7 +535,7 @@ func (d *Decoder) decodeShortVOP(p *vop, br *bitReader, f, ref *frame) error {
 				if cbp>>(5-i)&1 == 0 {
 					continue
 				}
-				if err := decodeInterBlock(br, qp, false, true, false, nil, &blk); err != nil {
+				if err := decodeInterBlock(br, qp, false, coefShort, false, nil, &blk); err != nil {
 					return err
 				}
 				idct(&blk)
@@ -692,7 +708,7 @@ func (d *Decoder) decodeBVOP(p *vop, br *bitReader, f, past, future *frame) erro
 				if cbp>>(5-i)&1 == 0 {
 					continue
 				}
-				if err := decodeInterBlock(br, int32(qp), p.altScan, false, v.quantType, &interM, &blk); err != nil {
+				if err := decodeInterBlock(br, int32(qp), p.altScan, coefMPEG4, v.quantType, &interM, &blk); err != nil {
 					return err
 				}
 				idct(&blk)

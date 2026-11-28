@@ -213,16 +213,9 @@ func mcHalf(dst []uint8, dstride int, ref *plane, x0, y0 int, m mv, w, h, rnd in
 	}
 }
 
-func readCoefs(br *bitReader, short bool, pos int, inv *[64]uint8, qf *[64]int32) error {
+func readCoefs(br *bitReader, mode int, pos int, inv *[64]uint8, qf *[64]int32) error {
 	for {
-		var last bool
-		var run, level int
-		var err error
-		if short {
-			last, run, level, err = readShortACEvent(br)
-		} else {
-			last, run, level, err = readACEvent(br, 1)
-		}
+		last, run, level, err := readCoefEvent(br, mode, 1)
 		if err != nil {
 			return err
 		}
@@ -237,13 +230,13 @@ func readCoefs(br *bitReader, short bool, pos int, inv *[64]uint8, qf *[64]int32
 	}
 }
 
-func decodeInterBlock(br *bitReader, qp int32, altScan, short, quantMPEG bool, matrix *[64]uint8, out *[64]int32) error {
+func decodeInterBlock(br *bitReader, qp int32, altScan bool, mode int, quantMPEG bool, matrix *[64]uint8, out *[64]int32) error {
 	var qf [64]int32
 	inv := &inverseScans[scanZZ]
 	if altScan {
 		inv = &inverseScans[scanV]
 	}
-	if err := readCoefs(br, short, 0, inv, &qf); err != nil {
+	if err := readCoefs(br, mode, 0, inv, &qf); err != nil {
 		return err
 	}
 	if quantMPEG {
@@ -265,7 +258,7 @@ func decodeShortIntraBlock(br *bitReader, coded bool, qp int32, out *[64]int32) 
 		dc = 128
 	}
 	if coded {
-		if err := readCoefs(br, true, 1, &inverseScans[scanZZ], &qf); err != nil {
+		if err := readCoefs(br, coefShort, 1, &inverseScans[scanZZ], &qf); err != nil {
 			return err
 		}
 	}
