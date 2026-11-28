@@ -72,8 +72,12 @@ func (f *frame) putIntraBlock(i, mbx, mby int, fieldDCT bool, b *[64]int32) {
 	default:
 		dst, stride, off = f.cr, f.strideC, mby*8*f.strideC+mbx*8
 	}
+	putBlockKernel(dst[off:], stride, b)
+}
+
+func putBlockGo(dst []uint8, stride int, b *[64]int32) {
 	for r := range 8 {
-		row := dst[off+r*stride : off+r*stride+8]
+		row := dst[r*stride : r*stride+8]
 		for c := range row {
 			row[c] = clampPixel(b[r*8+c])
 		}
@@ -147,8 +151,12 @@ func (f *frame) addBlock(i, mbx, mby int, fieldDCT bool, b *[64]int32) {
 	default:
 		dst, stride, off = f.cr, f.strideC, mby*8*f.strideC+mbx*8
 	}
+	addBlockKernel(dst[off:], stride, b)
+}
+
+func addBlockGo(dst []uint8, stride int, b *[64]int32) {
 	for r := range 8 {
-		row := dst[off+r*stride : off+r*stride+8]
+		row := dst[r*stride : r*stride+8]
 		for c := range row {
 			row[c] = clampPixel(int32(row[c]) + b[r*8+c])
 		}

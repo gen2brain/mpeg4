@@ -18,9 +18,26 @@ func qpelFilterVector(dst []uint8, dstride int, src []uint8, stride, step, w, h,
 	qpelFilterNEON(&dst[0], dstride, &src[0], stride, step, w, h, frac, rnd)
 }
 
+//go:noescape
+func putBlockNEON(dst *uint8, stride int, b *[64]int32)
+
+//go:noescape
+func addBlockNEON(dst *uint8, stride int, b *[64]int32)
+
+func putBlockVector(dst []uint8, stride int, b *[64]int32) {
+	_ = dst[7*stride+7]
+	putBlockNEON(&dst[0], stride, b)
+}
+
+func addBlockVector(dst []uint8, stride int, b *[64]int32) {
+	_ = dst[7*stride+7]
+	addBlockNEON(&dst[0], stride, b)
+}
+
 func dspInit() {
 	dspSets = append(dspSets, dspSet{"neon", func() {
 		islowKernel, xvidKernel = idctIslowNEON, idctXvidNEON
 		qpelKernel = qpelFilterVector
+		putBlockKernel, addBlockKernel = putBlockVector, addBlockVector
 	}})
 }

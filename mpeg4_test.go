@@ -1313,6 +1313,60 @@ func TestQpelKernels(t *testing.T) {
 	})
 }
 
+func TestBlockKernels(t *testing.T) {
+	blockKernelCases(t)
+	eachDSP(t, blockKernelCases)
+}
+
+func blockKernelCases(t *testing.T) {
+	rng := rand.New(rand.NewPCG(11, 12))
+	for n := range 20000 {
+		var b [64]int32
+		for i := range b {
+			switch n % 3 {
+			case 0:
+				b[i] = int32(rng.IntN(1024) - 512)
+			case 1:
+				b[i] = int32(rng.IntN(1<<21) - 1<<20)
+			default:
+				b[i] = int32(rng.IntN(70000) - 35000)
+			}
+		}
+		stride := 8 + rng.IntN(24)
+		got, want := make([]uint8, 7*stride+8), make([]uint8, 7*stride+8)
+		for i := range got {
+			got[i] = uint8(rng.IntN(256))
+		}
+		copy(want, got)
+		ref := append([]uint8(nil), got...)
+		putBlockGo(ref, stride, &b)
+		putBlockKernel(got, stride, &b)
+		for r := range 8 {
+			for c := range 8 {
+				want[r*stride+c] = uint8(max(0, min(255, int64(b[r*8+c]))))
+			}
+		}
+		if !bytes.Equal(got, want) || !bytes.Equal(ref, want) {
+			t.Fatalf("putBlock differs for %v", b)
+		}
+		for i := range got {
+			got[i] = uint8(rng.IntN(256))
+		}
+		copy(want, got)
+		copy(ref, got)
+		addBlockGo(ref, stride, &b)
+		addBlockKernel(got, stride, &b)
+		for r := range 8 {
+			for c := range 8 {
+				want[r*stride+c] = uint8(max(0, min(255, int64(want[r*stride+c])+int64(b[r*8+c]))))
+			}
+		}
+		if !bytes.Equal(got, want) || !bytes.Equal(ref, want) {
+			t.Fatalf("addBlock differs for %v", b)
+		}
+	}
+}
+
 func qpelRef(dst []uint8, dstride int, src []uint8, stride, step, w, h, frac, rnd int) {
 	for j := range h {
 		for i := range w {
