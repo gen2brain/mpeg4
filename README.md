@@ -2,7 +2,7 @@
 [![Status](https://github.com/gen2brain/mpeg4/actions/workflows/test.yml/badge.svg)](https://github.com/gen2brain/mpeg4/actions)
 [![Go Reference](https://pkg.go.dev/badge/github.com/gen2brain/mpeg4.svg)](https://pkg.go.dev/github.com/gen2brain/mpeg4)
 
-[MPEG-4 Part 2](https://en.wikipedia.org/wiki/MPEG-4_Part_2) video decoder in pure Go (DivX, Xvid, H.263), with an AVI demuxer. No CGo, no dependencies.
+[MPEG-4 Part 2](https://en.wikipedia.org/wiki/MPEG-4_Part_2) video decoder in pure Go (DivX, Xvid, H.263). No CGo, no dependencies.
 
 ### Usage
 
@@ -17,7 +17,7 @@ for {
 }
 ```
 
-Decode the video track of an AVI file:
+Decode the video track of an AVI file, opened with [demux](https://github.com/gen2brain/demux):
 
 ```go
 f, err := avi.Open(r, size)
@@ -37,7 +37,6 @@ Pictures come back in display order and stay valid until the next `Decode` or `N
 - I, P and B-VOPs, quarter sample motion, GMC and interlaced video
 - Data partitioning, RVLC and video packets
 - DivX packed bitstreams
-- AVI, including OpenDML
 
 ### License
 
