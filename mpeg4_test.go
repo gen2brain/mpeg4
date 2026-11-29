@@ -22,7 +22,7 @@ import (
 	"testing/iotest"
 	"time"
 
-	"github.com/gen2brain/mpeg4/avi"
+	"github.com/gen2brain/demux/avi"
 )
 
 func readFrameMD5(t *testing.T, path string) []string {
@@ -913,7 +913,7 @@ func decodeAVIMD5(t *testing.T, path string) ([]string, error) {
 }
 
 func TestAVIFrames(t *testing.T) {
-	files, _ := filepath.Glob("avi/testdata/*.avi")
+	files, _ := filepath.Glob("testdata/*.avi")
 	refs := map[string][]string{}
 	for _, f := range files {
 		for _, l := range readFrameMD5(t, strings.TrimSuffix(f, ".avi")+".framemd5") {
@@ -957,8 +957,8 @@ func TestVideo(t *testing.T) {
 		path  string
 		slots []int
 	}{
-		{"avi/testdata/b_pcm.avi", nil},
-		{"avi/testdata/mp3.avi", []int{0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}},
+		{"testdata/b_pcm.avi", nil},
+		{"testdata/mp3.avi", []int{0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}},
 	}
 	if dir := os.Getenv("CONFORMANCE_DIR"); dir != "" {
 		cases = append(cases, struct {
