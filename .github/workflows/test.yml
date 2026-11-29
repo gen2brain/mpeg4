@@ -51,6 +51,7 @@ jobs:
         include:
           - {pkg: ., target: FuzzDecode}
           - {pkg: ., target: FuzzHeaders}
+          - {pkg: ., target: FuzzReader}
           - {pkg: ./avi, target: FuzzOpen}
     runs-on: ubuntu-latest
     steps:

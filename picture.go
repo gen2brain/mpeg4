@@ -1,6 +1,9 @@
 package mpeg4
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"time"
+)
 
 // Picture is a decoded picture in 8-bit 4:2:0.
 type Picture struct {
@@ -12,6 +15,8 @@ type Picture struct {
 
 	// SARWidth and SARHeight are the pixel aspect ratio, 0 when unknown.
 	SARWidth, SARHeight int
+
+	pts time.Duration
 }
 
 type mbInfo struct {
@@ -28,6 +33,7 @@ type frame struct {
 	width, height    int
 	parW, parH       int
 	time             int64
+	res              int
 	y, cb, cr        []uint8
 	strideY, strideC int
 	info             []mbInfo
@@ -47,6 +53,10 @@ func newFrame(mbw, mbh int) *frame {
 
 func (f *frame) picture() *Picture {
 	f.pic = Picture{Width: f.width, Height: f.height, Y: f.y, Cb: f.cb, Cr: f.cr, StrideY: f.strideY, StrideC: f.strideC, SARWidth: f.parW, SARHeight: f.parH}
+	if f.res > 0 {
+		r := int64(f.res)
+		f.pic.pts = time.Duration(f.time/r)*time.Second + time.Duration(f.time%r)*time.Second/time.Duration(r)
+	}
 
 	return &f.pic
 }

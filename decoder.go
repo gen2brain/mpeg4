@@ -16,6 +16,8 @@ type Decoder struct {
 	dropped  int
 	timeBase int64
 	lastBase int64
+	shortTR  int
+	short    int64
 	idct     func(*[64]int32, bool)
 }
 
@@ -76,8 +78,12 @@ func (d *Decoder) decodeShort(data []byte) ([]*Picture, error) {
 			return pics, err
 		}
 		d.hs.vol = shortVOL(format)
+		if d.coded > 0 {
+			d.short += int64((p.timeInc - d.shortTR) & 255)
+		}
+		d.shortTR = p.timeInc
 		d.coded++
-		if pics, err = d.decodeVOP(p, &br, d.vopTime(p), pics); err != nil {
+		if pics, err = d.decodeVOP(p, &br, d.short*1001, pics); err != nil {
 			return pics, err
 		}
 	}
@@ -126,7 +132,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 			d.bframe = newFrame(mbw, mbh)
 		}
 		cur := d.bframe
-		cur.width, cur.height, cur.time = v.width, v.height, t
+		cur.width, cur.height, cur.time, cur.res = v.width, v.height, t, v.timeRes
 		cur.parW, cur.parH = v.parW, v.parH
 		if err := d.decodeBVOP(p, br, cur, d.past, d.future); err != nil {
 			return pics, err
@@ -138,7 +144,7 @@ func (d *Decoder) decodeVOP(p *vop, br *bitReader, t int64, pics []*Picture) ([]
 		d.spare = newFrame(mbw, mbh)
 	}
 	cur := d.spare
-	cur.width, cur.height, cur.time = v.width, v.height, t
+	cur.width, cur.height, cur.time, cur.res = v.width, v.height, t, v.timeRes
 	cur.parW, cur.parH = v.parW, v.parH
 	var err error
 	switch {

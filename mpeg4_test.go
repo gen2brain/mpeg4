@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gen2brain/mpeg4/avi"
@@ -517,6 +518,24 @@ func first(pics []*Picture) *Picture {
 	return pics[0]
 }
 
+func FuzzReader(f *testing.F) {
+	files, _ := filepath.Glob("testdata/*.m4v")
+	h263, _ := filepath.Glob("testdata/*.h263")
+	for _, file := range append(files, h263...) {
+		if data, err := os.ReadFile(file); err == nil {
+			f.Add(data[:min(len(data), 4096)])
+		}
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		r := NewReader(iotest.HalfReader(bytes.NewReader(data)))
+		for range 1000 {
+			if _, _, err := r.Next(); err == io.EOF {
+				return
+			}
+		}
+	})
+}
+
 func FuzzDecode(f *testing.F) {
 	files, _ := filepath.Glob("testdata/*.m4v")
 	h263, _ := filepath.Glob("testdata/*.h263")
@@ -579,6 +598,100 @@ func decodeAllMD5With(t *testing.T, data []byte, idct func(*[64]int32, bool)) (o
 	}
 
 	return out, nil
+}
+
+func TestReader(t *testing.T) {
+	files, _ := filepath.Glob("testdata/*.m4v")
+	h263, _ := filepath.Glob("testdata/*.h263")
+	for _, file := range append(files, h263...) {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, wantErr := decodeAllMD5(t, data)
+		for _, wrap := range []func(io.Reader) io.Reader{iotest.OneByteReader, iotest.HalfReader, func(r io.Reader) io.Reader { return r }} {
+			r := NewReader(wrap(bytes.NewReader(data)))
+			r.dec.idct = idctXvid
+			var got []string
+			var last time.Duration
+			var gotErr error
+			for {
+				p, at, err := r.Next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					gotErr = err
+					break
+				}
+				if len(got) > 0 && at <= last {
+					t.Errorf("%s: picture %d at %v after %v", file, len(got), at, last)
+				}
+				last = at
+				got = append(got, pictureMD5(p))
+			}
+			if !slices.Equal(got, want) || (gotErr == nil) != (wantErr == nil) {
+				t.Errorf("%s: reader gave %d pictures (%v), decoder %d (%v)", file, len(got), gotErr, len(want), wantErr)
+			}
+		}
+	}
+}
+
+func TestReaderTemporalWrap(t *testing.T) {
+	data, err := os.ReadFile("testdata/sh_qcif.h263")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = bytes.Clone(data)
+	for k, pic := range splitPictures(data) {
+		tr := (250 + 3*k) & 255
+		pic[2] = pic[2]&^3 | byte(tr>>6)
+		pic[3] = pic[3]&3 | byte(tr<<2)
+	}
+	r := NewReader(bytes.NewReader(data))
+	for k := 0; ; k++ {
+		_, at, err := r.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := time.Duration(3*k) * 1001 * time.Second / 30000; at != want {
+			t.Fatalf("picture %d at %v, want %v", k, at, want)
+		}
+	}
+}
+
+func TestReaderLimit(t *testing.T) {
+	stream, err := os.ReadFile("testdata/sp_qcif.m4v")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := decodeAllMD5(t, stream)
+	data := append(append([]byte{0, 0, 1, 0xb6}, bytes.Repeat([]byte{0xff}, 1<<20)...), stream...)
+	r := NewReader(iotest.HalfReader(bytes.NewReader(data)))
+	r.dec.idct = idctXvid
+	r.limit = 1 << 16
+	var got []string
+	errs := 0
+	for {
+		p, _, err := r.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			errs++
+			continue
+		}
+		got = append(got, pictureMD5(p))
+		if cap(r.buf) > 1<<18 {
+			t.Fatalf("buffer grew to %d bytes with a limit of %d", cap(r.buf), r.limit)
+		}
+	}
+	if errs == 0 || !slices.Equal(got, want) {
+		t.Fatalf("%d errors, %d pictures after the oversized chunk, want %d", errs, len(got), len(want))
+	}
 }
 
 func TestDCOnlyHint(t *testing.T) {
