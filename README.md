@@ -6,15 +6,15 @@
 
 ### Usage
 
-Decode a raw MPEG-4 stream:
+Decode a raw MPEG-4 or H.263 stream from an `io.Reader`:
 
 ```go
-d := mpeg4.NewDecoder("")
+r := mpeg4.NewReader(f)
 
-pics, err := d.Decode(data)
-...
-
-pics = d.Flush()
+for {
+    pic, pts, err := r.Next()
+    ...
+}
 ```
 
 Decode the video track of an AVI file:
